@@ -14,8 +14,14 @@ crates/
       lib.rs              crate root, re-exports, BoxFuture
       manager.rs          CitationManager: routing, retrieval loop, chaining, get()
       source/             the Source trait + built-in sources
-        mod.rs            Source (fetch step + read step), Outcome, Interpreted, RetrieveCtx
-        arxiv.rs          arXiv Atom API (xmlparser), version resolution, DOI overrides on read
+        mod.rs            Source (fetch step + read step), Outcome, Interpreted, RetrieveCtx,
+                          FormatParser
+        atom.rs           (crate-private) shared by arxiv and hexagon: Atom query, feed reader
+                          (xmlparser), version selection, DOI logic on read
+        arxiv.rs          arXiv Atom API, version resolution, DOI overrides on read
+        hexagon.rs        Hexagon Atom API (hexagonmath.org), JSON fallback for an older version
+        github.rs         GitHub repositories: CITATION.cff, else an API-checked fallback citation
+          github/cff.rs   Citation File Format → CSL-JSON
         doi.rs            doi.org content negotiation
         manual.rs         key-is-the-text escape hatch
         bibfile.rs        bibliography files (pluggable parser; JSON default)
@@ -29,8 +35,8 @@ crates/
       env.rs              Timer trait; Clock + Timestamp are cachette's, re-exported
       csl.rs              CSL-JSON helpers (id, merge, field lookup)
       error.rs            crate Error
-    tests/                integration.rs, arxiv.rs, arxiv_dois.rs,
-                          bibfile_data.rs, concurrency.rs, retry.rs,
+    tests/                integration.rs, arxiv.rs, arxiv_dois.rs, hexagon.rs,
+                          github.rs, bibfile_data.rs, concurrency.rs, retry.rs,
                           cache_policy.rs, manager_contract.rs, reporting.rs,
                           read_time_options.rs
   autocitefetch-std/      std backends for non-WASM consumers
@@ -44,10 +50,11 @@ crates/
     examples/resolve.rs   end-to-end demo (doi + manual + bib)
   autocitefetch-cli/      the `autocitefetch` command-line tool
     src/
-      main.rs             wiring: flags → sources → retrieve/get → CSL-JSON array
+      main.rs             wiring: flags → sources → retrieve/get → CSL-JSON array; GITHUB_TOKEN
       cli.rs              the clap argument surface
       input.rs            citation lists (`prefix:key` per line) → (prefix, key) pairs
-      formats.rs          JSON/YAML for --bib files and --arxiv-doi-overrides
+      batching.rs         --refresh-batching PREFIX:SETTINGS parsing
+      formats.rs          JSON/YAML for --bib files, --arxiv-doi-overrides, and CITATION.cff
       progress.rs         --verbose rendering: Reporter → stderr lines
 ```
 
@@ -134,9 +141,9 @@ of cachette's `engine/jsonl.rs`.
 | Decision | Choice |
 |---|---|
 | Execution model | **Async, executor-agnostic** (`core::future::Future`; boxed futures keep traits object-safe). |
-| CSL-JSON model | **Generic JSON value** (`serde_json::Value`) — lossless passthrough of doi.org / bib data; arXiv mapping done by hand. |
+| CSL-JSON model | **Generic JSON value** (`serde_json::Value`) — lossless passthrough of doi.org / bib data; arXiv, Hexagon, and `CITATION.cff` mappings done by hand. |
 | Cache interface | **Synchronous, per-entry** `CacheStore` keyed by citation id, holding one CSL-JSON item per id — the source's answer. Implemented over any `cachette::Store` (`StoreCache`), or on a session of a host's `cachette::Manager` (`SessionCache`). |
-| Run options | **Applied on read**: arXiv DOI overrides and chain target (`Source::interpret`) and dropped fields (`get`) never change the cache. Only the cache's `StoragePolicy` (TTL policy, `keep_reference`, `keep_abstract`) shapes its contents. |
+| Run options | **Applied on read**: arXiv DOI overrides, the arXiv and Hexagon chain targets (`Source::interpret`), and dropped fields (`get`) never change the cache. Only the cache's `StoragePolicy` (TTL policy, `keep_reference`, `keep_abstract`) shapes its contents. |
 | Trait surface | **Separate composable traits** (`Fetcher`, `CacheStore`, `Clock`, `Timer`) assembled on the manager. |
 | Progress reporting | **One synchronous method + a borrowed `#[non_exhaustive]` event enum** (`Reporter`), optional and `Rc`-shared rather than a fifth generic parameter. Async would add yield points to the retrieval loop; named callbacks would make filtering and throttling a per-method chore. |
 
@@ -190,10 +197,13 @@ of cachette's `engine/jsonl.rs`.
   the length of a rate-limit gap or a backoff. Here every wait, request, chunk
   and per-citation outcome is announced through an injected `Reporter`, with no
   ambient logger and no allocation when nobody is listening.
-- **Host-parses I/O for config** — the library takes overrides as data, and the
-  `bib` source's byte→CSL step is a pluggable parser (`with_parser`), so any
-  serde format (YAML, TOML, …) works without the `no_std` core depending on it.
-  `BibliographyFileSource::from_entries` skips loading entirely.
+- **Host-parses I/O for config** — the library takes overrides as data, and a
+  source that reads a format other than JSON takes the host's decoder, a
+  `FormatParser` (bytes → JSON value): the `bib` source's byte→CSL step
+  (`with_parser`) and the `github` source's `CITATION.cff` decoder
+  (`GithubSource::new`, YAML). Any serde format (YAML, TOML, …) works without
+  the `no_std` core depending on it. `BibliographyFileSource::from_entries`
+  skips loading entirely.
 
 
 ## Command-line tool
@@ -204,22 +214,25 @@ colon so a `manual:` key can contain colons of its own.
 
 | Flag | |
 |---|---|
-| `--enable`/`--disable <SOURCE>` | narrow the registered sources (`arxiv`, `doi`, `bib`, `manual`); default is all four |
+| `--enable`/`--disable <SOURCE>` | narrow the registered sources (`arxiv`, `doi`, `hexagon`, `github`, `bib`, `manual`); default is all six |
 | `--bib <FILE>`, `--bib-format` | bibliography files or URLs for the `bib` source — **JSON or YAML**, auto-detected |
 | `--arxiv-doi-overrides <FILE>` | JSON/YAML map of arXiv id → DOI; a `null` value suppresses the DOI |
 | `--no-arxiv-chaining` | keep arXiv metadata instead of chaining to doi.org |
+| `--no-hexagon-chaining` | keep Hexagon metadata instead of chaining a record with a DOI to doi.org |
 | `--manual-format <NAME>` | markup name a `manual:` text is emitted under — `{"_ready_formatted": {"<NAME>": …}}` (default `flm`) |
 | `--cache-dir`, `--cache-name` | where the cache lives (default: `.citations` in the working directory) |
 | `--keep-abstract`, `--keep-references` | keep the `abstract` / `reference` field in the cache and the output (both left out by default) |
 | `--drop-field <FIELD>` | remove a top-level field from the output only; the cache is not changed |
 | `-v`/`-vv` | progress on stderr: `-v` for passes, per-source counters and long waits; `-vv` adds every HTTP request and resolved citation, unthrottled |
 | `--output`, `--compact`, `--user-agent` | |
+| `GITHUB_TOKEN` (environment) | a GitHub token for the `github` source: raises the REST API limit from 60 requests per hour (to 5000 for a personal access token, 1000 per repository for a GitHub Actions `GITHUB_TOKEN`); sent to `api.github.com` and `raw.githubusercontent.com` only; when a `github:` citation hits the rate limit without it, the tool says to set it |
 
 Exit status is `0` when every citation resolved, `1` when some did not (the
 rest are still written, and each failure is reported on stderr), `2` on a fatal
 error. YAML support lives entirely in this crate — the `no_std` core stays free
 of format crates, so the CLI parses `--bib` files through
-[`BibliographyFileSource::with_parser`] and hands arXiv overrides over as data.
+[`BibliographyFileSource::with_parser`], hands arXiv overrides over as data, and
+gives the `github` source its YAML decoder for `CITATION.cff` files.
 
 The cache is the `SingleFileCacheStore` described above, renamed to a dotted
 base so the whole family hides in the user's working directory. A finished run
@@ -241,12 +254,13 @@ while it is in flight — no un-ignoring needed, since they sit under their own
 Implemented and tested end-to-end: the manager, routing, chaining, cache/TTL
 policy, the driver, transparent retry/backoff, progress reporting, the
 cache seam over cachette (the single-file JSONL cache, any cachette store, and
-a session of a host's cachette manager), all four sources (`arxiv`, `doi`, `manual`, `bib`),
-concurrent within-pass source execution, the `std` backends including a
-`ureq`-based HTTP `Fetcher` (with `file:` support), and the `autocitefetch`
-command-line tool. The arXiv source parses the Atom feed with `xmlparser` (a
-verified `no_std` crate), decodes XML entity references, does version resolution,
-and chains to DOI. The test suite passes; the core builds for `wasm32-unknown-unknown`;
+a session of a host's cachette manager), all six sources (`arxiv`, `doi`, `hexagon`,
+`github`, `manual`, `bib`), concurrent within-pass source execution, the `std` backends
+including a `ureq`-based HTTP `Fetcher` (with `file:` support), and the `autocitefetch`
+command-line tool. The arXiv and Hexagon sources share an Atom reader built on
+`xmlparser` (a verified `no_std` crate), which decodes XML entity references; both do
+version resolution and chain to DOI. The GitHub source converts `CITATION.cff` (decoded
+by the host) to CSL-JSON. The test suite passes; the core builds for `wasm32-unknown-unknown`;
 clippy and rustdoc are warning-free. CI (`.github/workflows/ci.yml`) enforces all
 of these on stable and on the MSRV (1.86).
 
@@ -256,9 +270,10 @@ of these on stable and on the MSRV (1.86).
   the traits). The core already compiles for wasm32; for the cache, a browser
   host loads a `cachette::MemoryStore` before the run (`cachette::import`) and
   saves it after (`cachette::export`).
-- **YAML in the library** — the CLI reads YAML bibliographies and override maps,
-  but it does so as a host, via `with_parser`. JSON stays the core's only
-  built-in format (YAML/TOML/… work the same way for any other host).
+- **YAML in the library** — the CLI reads YAML bibliographies, override maps, and
+  `CITATION.cff` files, but it does so as a host, through a `FormatParser`. JSON
+  stays the core's only built-in format (YAML/TOML/… work the same way for any
+  other host).
 - An async-runtime `Fetcher`/`Timer` (the bundled std ones are blocking, fine for
   CLI/batch; on tokio, impl the traits with `reqwest` / `tokio::time::sleep`).
 
@@ -319,8 +334,9 @@ Two rules follow, and both are load-bearing:
   therefore built **per bucket** in `run_passes`, not once per pass — that is the only reason it is
   constructed inside the per-source future.
 - **A chain target prefix is configuration, not an assumption.** `ArxivSource::chain_dois_to(Some(p))`
-  names the prefix `interpret` answers in `Interpreted::Chained` (`None` disables chaining); the CLI passes
-  `SourceKind::Doi.prefix()` so both ends of the chain are named in one place. Pointing at an
+  (and `HexagonSource::chain_dois_to`, the same) names the prefix `interpret` answers in
+  `Interpreted::Chained` (`None` disables chaining); the CLI passes `SourceKind::Doi.prefix()` to both,
+  so the two ends of each chain are named in one place. Pointing at an
   unregistered prefix is not an error at build time — it surfaces as a failure on the chain target,
   attributed via `origin` to the citation that produced it.
 
@@ -336,6 +352,8 @@ A worklist loop, not a fixed pipeline:
   |---|---|---|
   | `doi` | default (trim + lowercase) | DOIs are case-insensitive identifiers ⇒ one cache id per DOI |
   | `arxiv` | **trim only** | old-style ids carry a case-significant subject class (`math.AG/0601001`); the feed `<id>` is matched case-sensitively and `arxivid` is sliced out of it |
+  | `hexagon` | default (trim + lowercase) | an id is digits, a dot, and an optional `v`: only the `v` can vary in case, so `2612.04971V2` and `2612.04971v2` share one cache id |
+  | `github` | **trim; lowercase `owner/repo` only** | GitHub matches owner and repository names case-insensitively (one cache id per repository), but branch and tag names are case-sensitive, so the `#ref` part is kept verbatim |
   | `bib` | **trim only** | a bib key is an opaque label matched byte-for-byte against the file's `id`; folding it would silently miss, or collide `Bell`/`bell` |
   | `manual` | **identity** | the key *is* the formatted citation text — case and whitespace are the payload |
 
@@ -343,8 +361,9 @@ A worklist loop, not a fixed pipeline:
   routing/`seen`-dedup/bucketing/storage all key on the canonical form, and `" 1211.1037 "` /
   `"1211.1037"` or `10.1103/PhysRevA.86.052329` / `10.1103/physreva.86.052329` collapse into one
   fetch/entry), every `Interpreted::Chained` answer (its key normalized by the **target** source's
-  policy, so a chain matches the id its target lands under — this is why `arxiv.rs` emits its DOI
-  chain key verbatim and needs no DOI case handling of its own), and both `get`/`get_by_id` and each
+  policy, so a chain matches the id its target lands under — this is why `arxiv.rs` and `hexagon.rs`
+  emit their DOI chain key verbatim, through `atom.rs`, and need no DOI case handling of their own),
+  and both `get`/`get_by_id` and each
   `get` chain hop. An unknown prefix has no source to consult, so its key is used verbatim. Sources thus
   only ever see already-normalized keys; **do not re-normalize inside a source**. Implementations
   must be idempotent — the manager applies the policy more than once along a chain.
@@ -436,7 +455,8 @@ load-bearing and each is easy to undo by accident:
 
 Emission sites: `manager.rs` (retrieve/pass lifecycle, per-citation outcomes, the `CacheFlush` wait),
 `driver.rs` (source start/progress/finish, the `RateLimit` wait), `retry.rs` (`RequestStarted`/
-`Finished`, the `Backoff` wait). Sources reach it as `ctx.reporter` but rarely need to.
+`Finished`, the `Backoff` wait). Sources reach it as `ctx.reporter` but rarely need to: `hexagon.rs`
+does, to announce the `RateLimit` waits between the requests of one chunk.
 
 **Cache-lock waits are bracketed around `store.flush()` in the manager, not emitted from inside
 the store.** The store is any cachette store, which knows nothing of this crate's reporter. `flush`
@@ -455,7 +475,8 @@ No chain pointer is stored. A cached item is what its source returned; whether i
 derived on read, by `Source::interpret(key, item)`, which answers `Interpreted::Concrete(item)` or
 `Interpreted::Chained { prefix, key, set_properties }` under the source's current configuration
 (the default implementation answers the item). arXiv answers `Chained` to its `chain_dois_to`
-prefix for a versionless key whose item has a DOI after the overrides (see Sources).
+prefix for a versionless key whose item has a DOI after the overrides, and Hexagon does the same,
+with no overrides (see Sources).
 
 `get()` walks up to `max_chain_depth` (16) links: it reads each link, interprets it with the source
 registered for its prefix (a link with no such source is taken as concrete), and accumulates
@@ -469,13 +490,14 @@ it; chain discovery is dynamic via the worklist. It returns borrowed (not `'stat
 because a chain target is *configuration* — see the prefix-binding section — so a host can still
 check up front that every prefix a source will point at is registered.
 
-**The chain key is lowercased; the CSL `DOI` field is not.** `arxiv.rs` answers
-`Interpreted::Chained { key: doi, .. }` **verbatim** — the manager then runs the target key through
-the `doi` source's `normalize_key` (trim + lowercase), in `retrieve` and when `get()` walks it, so
-two entries whose DOIs differ only in case dedup to one `doi:` cache id. That id is an *internal
+**The chain key is lowercased; the CSL `DOI` field is not.** `arxiv.rs` and `hexagon.rs` (through
+`atom.rs`'s `interpret_doi`) answer `Interpreted::Chained { key: doi, .. }` **verbatim** — the
+manager then runs the target key through the `doi` source's `normalize_key` (trim + lowercase), in
+`retrieve` and when `get()` walks it, so two entries whose DOIs differ only in case dedup to one
+`doi:` cache id. That id is an *internal
 identifier*. The CSL field is a separate thing: it is the CSL-standard uppercase **`DOI`** key
 holding the DOI **verbatim** (DOIs display in their registered mixed case), written that way by
-`arxiv.rs` and by `doi.rs`'s `canonicalize_doi_key`. Don't "unify" the two — lowercasing the field
+`arxiv.rs`, `hexagon.rs`, and `doi.rs`'s `canonicalize_doi_key`. Don't "unify" the two — lowercasing the field
 breaks CSL compliance, and case-preserving the cache key breaks dedup.
 
 ### Cache policy (`cache.rs`, cachette's `TtlPolicy`)
@@ -542,7 +564,9 @@ citations nobody cites any more would waste rate-limited requests. Because plann
 | prefix | min_batch / max_defer / top-up |
 |---|---|
 | `arxiv` | 20 / 2 d / ≥ 50% age, fill to chunk boundary |
+| `hexagon` | 10 / 2 d / ≥ 50% age, fill to chunk boundary |
 | `doi` | 10 / 30 d / ≥ 80% age, only to reach `min_batch` (`Extra(0)`) |
+| `github` | 5 / 7 d / ≥ 80% age, only to reach `min_batch` (`Extra(0)`) |
 | `bib` | 0 / 0 / any age, chunk boundary (one file read refreshes everything) |
 | `manual` | `EAGER` (TTL 0: always a miss) |
 
@@ -554,10 +578,15 @@ Each `Source` declares `chunk_size`, `min_interval`, `default_ttl`, `refresh_bat
 `min_interval - elapsed_since_previous_request`, and the manager threads that per-prefix timestamp
 across passes, so the second pass of an arXiv→DOI chain cannot hit doi.org with 0 ms spacing.
 (Pacing state is per-`retrieve()` call; back-to-back `retrieve()`s on one manager still reset it.)
+The driver paces *chunks*; a source that makes several requests for one chunk may pace them itself
+(`hexagon.rs` does, for its JSON fallbacks, with `ctx.timer` and `ctx.clock`; `github.rs` does not:
+its two or three requests per key go to two hosts, and at most two go to the API).
 
 | prefix | chunk / interval / TTL | notes |
 |---|---|---|
-| `arxiv` | 100 / 3100 ms / 10 d | Atom feed parsed with `xmlparser`; version resolution; caches the arXiv metadata with the feed's DOI; on read, applies the DOI overrides and chains to the prefix set by `chain_dois_to` (default `Some("doi")`) |
+| `arxiv` | 100 / 3100 ms / 10 d | Atom feed parsed with `xmlparser` (the reader in `atom.rs`, shared with `hexagon`); version resolution; caches the arXiv metadata with the feed's DOI; on read, applies the DOI overrides and chains to the prefix set by `chain_dois_to` (default `Some("doi")`) |
+| `hexagon` | 50 / 1000 ms / 10 d | Hexagon's arXiv-compatible Atom feed, read with `atom.rs`; keys validated before any request; a versioned key for a version other than the latest costs one JSON request (see below); caches the Hexagon metadata with the DOI, if any; on read, chains a versionless key with a DOI to the prefix set by `chain_dois_to` (default `Some("doi")`) |
+| `github` | 1 / 1000 ms / 30 d (360 d at a full commit SHA) | `CITATION.cff` from `raw.githubusercontent.com`, decoded by the host's `FormatParser` and converted to CSL-JSON (`github/cff.rs`); without one, the REST API tells a fallback citation ("GitHub repository Owner/Repo …") from `Missing` (see below); optional token; no chaining |
 | `doi` | 1 / 1100 ms / 360 d | doi.org content negotiation returns CSL-JSON, stored as returned minus the fields the `StoragePolicy` omits (`reference`/`abstract` by default, removed by the manager before `put`) — the source's only touch is `canonicalize_doi_key`, which renames a nonstandard lowercase `doi` key up to the CSL-standard uppercase `DOI` (doi.org already sends `DOI`, so it is normally a no-op) |
 | `manual` | ∞ / 0 / **0** | key *is* the formatted text, stored under `_ready_formatted: {<format_name>: <text>}` — the format name is a required `ManualSource::new` argument (host config, like a chain prefix; the CLI's `--manual-format` defaults to `flm`, matching JS); TTL 0 ⇒ ephemeral (readable for the life of the cache object, **never persisted** to `citations.jsonl` or a log, gone on restart — enforced by cachette's `WithEphemeral`, which `StoreCache` wraps around its store, keyed on the expiry times, not on the prefix) |
 | `bib` | ∞ / 0 / 60 s | file(s) fetched through the `Fetcher` (`file:` URLs), indexed by `id` |
@@ -579,6 +608,59 @@ reference. This diverges from the Python reference, which uses the original `<pu
 date, so a paper's citation *year* may differ from Python's output. For a versioned request `issued`
 is that specific version's date, not v1's. Only the per-entry `<updated>` is read (the feed-level
 `<updated>` is ignored).
+
+**Hexagon** (`hexagonmath.org`) numbers its records like new-style arXiv ids (`2612.04971`, version
+`2612.04971v2`) and serves an Atom feed of the same shape as arXiv's, from an endpoint with the same
+query syntax (`/api/query?id_list=…&max_results=…`, at most 50 ids). `hexagon.rs` therefore reuses
+`atom.rs` for the request, the feed reader, version selection, and the DOI logic on read (no
+overrides; `hexagonid` is the id field in `set_properties`). The reader also reads Hexagon's
+`<mathlake:contributorType>`, so an author marked `organization` becomes a CSL `literal` (arXiv
+authors are all persons, as before). Keys are validated (`^\d{4}\.\d{5}(v[1-9]\d*)?$`) before any
+request: a malformed key is `Missing` and is never sent, so it cannot make the request fail for the
+other keys of its chunk. The one Hexagon-specific complication is that **the Atom endpoint ignores an
+explicit version**: whatever version is asked for, it answers the latest published version of the
+record. A versioned key is therefore answered from the feed only when the feed carries that exact
+version (the common case: the latest version is cited); when the feed has no entry for the record,
+the key is `Missing`; otherwise one `GET https://hexagonmath.org/api/v1/works/<id>vN` asks the JSON
+API, which honors versions: a 200 is mapped to the same CSL shape as a feed entry, a 404 is `Missing`
+(no such version). These extra requests are made inside one `retrieve_chunk`, so the source spaces
+them itself (start→start, announced as `Wait::RateLimit`), and waits out the interval after the last
+one before it returns, since the driver measures its next gap from the chunk's first request. The
+item is a CSL `article` (CSL 1.0.2's type for a preprint) with `publisher: "Hexagon"`, `number:
+"hexagon:<key>"` and `URL: https://hexagonmath.org/<key>` for the key as requested, `hexagonid`, and
+`hexagon_version_number`; `hexagon:` in `number` is Hexagon's own identifier scheme, not the prefix
+the source is registered under.
+
+**GitHub.** A key is `owner/repo` (the default branch) or `owner/repo#ref` (a branch, a tag, or a
+full or abbreviated commit SHA), validated before any request; there is no URL form, and the ref is
+not one of git's other spellings of a branch or tag (`HEAD`, `@`, or a ref under `refs/`, `heads/`, or
+`tags/`), which would give one citation a second cache id. The source fetches
+`https://raw.githubusercontent.com/<owner>/<repo>/<ref or HEAD>/CITATION.cff` first. That host is not
+subject to the REST API's rate limit (60 requests per hour without a token), so the common case, a
+repository with a `CITATION.cff`, takes one request and no REST API request. Its 404 does not say *what* is absent (the file, the ref, or the repository), so only
+then is the REST API asked: `GET /repos/{owner}/{repo}` without a ref; with a ref,
+`…/branches/{ref}` and `…/commits/{ref}` (the commit first when the ref looks like a SHA), which also
+tell whether the ref is a branch, a tag, or a commit. raw.githubusercontent.com does not resolve
+every abbreviated SHA of an existing commit, so when the API resolves an abbreviated ref to a commit,
+the file is requested once more at the full SHA. A target that exists but has no `CITATION.cff`
+resolves to a fallback item titled exactly "GitHub repository Owner/Repo", plus "(branch X)", "(tag
+X)", or "(commit abcdef1)", in the canonical `Owner/Repo` spelling the API reports (the key's
+spelling if it reports none), with no author or date. An API 404 (or 422, for a ref) is `Missing`; a
+rate-limited answer (403 or 429 with `x-ratelimit-remaining: 0`) is `Failed`, never `Missing`, and
+its message says that a token raises the limit (to 5000 requests per hour for a personal access
+token). A `CITATION.cff` is YAML,
+and the core has no YAML decoder, so `GithubSource::new` requires a `FormatParser`; `github/cff.rs`
+maps the decoded value to CSL-JSON, following citation-js's CFF converter, and prefers
+`preferred-citation` as GitHub's "Cite this repository" does (without mixing in the root's software
+fields). Every item carries `github_repository` (and `github_ref` for a key with a ref). The optional
+token (`with_token`) is sent as `authorization: Bearer …` to `api.github.com` and
+`raw.githubusercontent.com` only, the two fixed base URLs the source builds every request from; the
+source never puts it in a URL, an error message, or its `Debug` output. It is trimmed, and ignored
+unless it is non-empty visible ASCII: an HTTP client may refuse another header value with an error
+that quotes the header (ureq does), which would put the token in a failure message. An entry whose ref is a full
+40-digit SHA gets a 360-day TTL (`Outcome::Concrete { ttl }`), since nothing at a commit changes.
+`interpret` is the default: a `CITATION.cff` with a DOI is not chained, because that DOI is usually
+the software's own and the file is what its authors ask to be cited with.
 
 ### The cache seam (`store.rs`) and its backends
 
@@ -638,8 +720,17 @@ anywhere**, still). Things worth keeping straight:
   `cargo build -p autocitefetch --target wasm32-unknown-unknown`.
 - **`clap`/`serde_yaml_ng` live only in this crate.** `formats.rs` is the whole YAML story:
   `--bib` files go through `BibliographyFileSource::with_parser` (so they still travel the one
-  `Fetcher` choke point, URLs included) and `--arxiv-doi-overrides` is parsed host-side and passed
-  to `with_override_dois` as *data* — never through `load_override_dois`, which is JSON-only.
+  `Fetcher` choke point, URLs included), `--arxiv-doi-overrides` is parsed host-side and passed
+  to `with_override_dois` as *data* — never through `load_override_dois`, which is JSON-only — and
+  the `github` source gets `formats::parser_for(Format::Yaml)` as its `CITATION.cff` decoder.
+  `main.rs`'s tests resolve a `github:` citation whose `CITATION.cff` is real YAML through that
+  parser and a mock fetcher (the core's own tests can only write their fixtures in JSON).
+- **`GITHUB_TOKEN`** is read from the environment, not from a flag (a command line is visible to the
+  other users of the machine), trimmed, and passed to `GithubSource::with_token` when it is not
+  blank. A value with a character no token has (anything but visible ASCII) is ignored with a
+  warning, since an HTTP client may quote a rejected header value in its error.
+- `--no-hexagon-chaining` mirrors `--no-arxiv-chaining`; both chain targets are
+  `SourceKind::Doi.prefix()`.
 - `--bib-format auto` tries **JSON first, then YAML**: YAML is not exactly a JSON superset (a large
   integer literal is valid JSON and out of range for the YAML reader), and serde_json's errors on a
   broken JSON file are far better. Both errors are reported on failure.
@@ -685,8 +776,9 @@ anywhere**, still). Things worth keeping straight:
   against a crate whose whole thesis is that every capability is injected and nothing is `Send`. A
   host can bridge `Reporter` → `tracing` in ten lines.
 - Host-parses-config principle: the library takes **data**, not file formats. Non-JSON formats reach
-  it via `BibliographyFileSource::with_parser` / `from_entries` and `ArxivSource::with_override_dois`.
-  Don't add format crates (YAML/TOML/BibTeX) to the core.
+  it via a host-supplied `FormatParser` (`BibliographyFileSource::with_parser`, `GithubSource::new`),
+  `BibliographyFileSource::from_entries`, and `ArxivSource::with_override_dois`. Don't add format
+  crates (YAML/TOML/BibTeX) to the core.
 
 ## Testing conventions
 
@@ -714,12 +806,18 @@ Tests must not hit the network. Only `examples/resolve.rs` does.
 ## Adding a source
 
 Implement `Source` in `crates/autocitefetch/src/source/<name>.rs`, re-export it from `source/mod.rs`,
-build the URL with the module-local percent-encoder (see `arxiv.rs`/`doi.rs` — deliberately
-hand-rolled to avoid a `url` dependency), fetch via `ctx.fetcher`, and return one `Resolution` per
-key. Override `normalize_key` only if the default (trim + lowercase) is wrong for your key space —
-and keep it idempotent. **Do not hard-code a prefix**: read `ctx.prefix` for the one this batch is
-being answered under, and take any chain *target* prefix as configuration (`chain_dois_to`). Users
-can also register their own source at runtime; nothing about the built-ins is privileged.
+build the URL with a module-local percent-encoder (see `doi.rs` and `github.rs` for path segments,
+`atom.rs` for query components — deliberately hand-rolled to avoid a `url` dependency), fetch via
+`ctx.fetcher`, and return one `Resolution` per key. A service with an arXiv-compatible Atom API
+reuses `atom.rs` (the request, the feed reader, version selection, the DOI logic on read; an
+`AtomApi` names the endpoint, the host of the entry ids, and the service's name in messages), as
+`hexagon.rs` does. A source that reads a format other than JSON takes a `FormatParser` from the host
+(as `GithubSource::new` and `BibliographyFileSource::with_parser` do) and works on the decoded JSON
+value, so the core gains no format crate. Override `normalize_key` only if the default (trim +
+lowercase) is wrong for your key space — and keep it idempotent. **Do not hard-code a prefix**: read
+`ctx.prefix` for the one this batch is being answered under, and take any chain *target* prefix as
+configuration (`chain_dois_to`). Users can also register their own source at runtime; nothing about
+the built-ins is privileged.
 
 ## Docs convention
 

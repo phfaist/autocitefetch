@@ -391,7 +391,8 @@ where
     /// `" 1211.1037 "`/`"1211.1037"` and `"10.1103/PhysRevA.86.052329"`/
     /// `"10.1103/physreva.86.052329"` each collapse to one cache id and one
     /// fetch. Sources whose keys are not case-insensitive identifiers narrow that
-    /// (`manual` keeps its key verbatim; `arxiv`/`bib` trim only). A key whose
+    /// (`manual` keeps its key verbatim; `arxiv`/`bib` trim only; `github`
+    /// lowercases only the `owner/repo` part, not the `#ref`). A key whose
     /// prefix has **no registered source** has no policy to consult and is used
     /// verbatim — that unknown-prefix cite is reported exactly as it was passed
     /// in.

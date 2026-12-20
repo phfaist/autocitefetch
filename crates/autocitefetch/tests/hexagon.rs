@@ -86,6 +86,9 @@ struct MockFetcher {
     clock: SimClock,
     routes: StdMap<String, Reply>,
     calls: Rc<RefCell<Vec<Call>>>,
+    /// How long each request takes, in [`SimClock`] milliseconds: the clock
+    /// advances by this much after the call is recorded. Zero by default.
+    latency_ms: i64,
 }
 
 impl MockFetcher {
@@ -94,7 +97,13 @@ impl MockFetcher {
             clock: clock.clone(),
             routes: StdMap::new(),
             calls: Rc::new(RefCell::new(Vec::new())),
+            latency_ms: 0,
         }
+    }
+    /// Make every request take `ms` milliseconds of simulated time.
+    fn latency(mut self, ms: i64) -> Self {
+        self.latency_ms = ms;
+        self
     }
     fn route(mut self, url: &str, status: u16, body: &str) -> Self {
         self.routes
@@ -119,6 +128,7 @@ impl Fetcher for MockFetcher {
             accept: req.headers.get("accept").cloned(),
             at: self.clock.0.get(),
         });
+        self.clock.0.set(self.clock.0.get() + self.latency_ms);
         let result = match self.routes.get(&req.url) {
             Some(Reply::Status(status, body)) => Ok(Response {
                 status: *status,
@@ -598,15 +608,22 @@ fn absent_record_is_missing_without_a_json_request() {
         "hexagon:9999.99999",
         json!({"type": "article", "title": "Stale"}),
     );
+    seed_stale(
+        mgr.store(),
+        "hexagon:9999.99998v1",
+        json!({"type": "article", "title": "Stale v1"}),
+    );
 
     let report = block_on(mgr.retrieve(&cites(&keys))).unwrap();
     assert_eq!(urls(&calls), [atom_url(&keys)], "no JSON fallback for an absent record");
+    // Missing, not Failed, for both the versionless and the versioned key: the
+    // stale copies are dropped rather than grace-served, and still reported.
     assert_eq!(report.failures.len(), 2, "failures: {:?}", report.failures);
     for f in &report.failures {
         assert!(f.message.contains("no Hexagon record"), "{}", f.message);
         assert!(f.message.contains(&format!("hexagon:{}", f.key)), "{}", f.message);
     }
-    assert!(stored_ids(mgr.store()).is_empty(), "the stale copy is dropped");
+    assert!(stored_ids(mgr.store()).is_empty(), "the stale copies are dropped");
 }
 
 // --- key validation and normalization ---------------------------------------
@@ -640,6 +657,10 @@ fn malformed_keys_are_missing_and_never_sent() {
         "hexagon:2612.04971",      // the scheme is not part of the key
     ];
     let cites: Vec<(String, String)> = bad.iter().map(|k| ("hx".to_string(), k.to_string())).collect();
+    // A stale copy under a malformed id (as an older version of the source
+    // might have left): Missing, not Failed, so it is dropped rather than
+    // grace-served, and the key is still reported.
+    seed_stale(mgr.store(), "hx:abc", json!({"type": "article", "title": "Stale"}));
     let report = block_on(mgr.retrieve(&cites)).unwrap();
 
     assert!(calls.borrow().is_empty(), "nothing is sent: {:?}", urls(&calls));
@@ -652,7 +673,7 @@ fn malformed_keys_are_missing_and_never_sent() {
         );
         assert!(f.message.contains(&format!("`hx:{}`", f.key)), "{}", f.message);
     }
-    assert!(stored_ids(mgr.store()).is_empty());
+    assert!(stored_ids(mgr.store()).is_empty(), "the stale copy is dropped");
 }
 
 #[test]
@@ -845,7 +866,10 @@ fn json_fallbacks_are_paced_start_to_start() {
         simple_entry("2601.00001v1", "One"),
         simple_entry("2601.00004v3", "Four"),
     ]);
+    // Each request takes 300 ms, so start-to-start pacing (what the source
+    // must do) and end-to-start pacing (a fixed wait after each answer) differ.
     let fetcher = MockFetcher::new(&clock)
+        .latency(300)
         .route(&atom_url(&keys), 200, &body)
         .route(
             &works_url("2601.00002v1"),
@@ -868,12 +892,13 @@ fn json_fallbacks_are_paced_start_to_start() {
         log.iter().map(|c| c.url.clone()).collect::<Vec<_>>(),
         [atom_url(&keys), works_url("2601.00002v1"), works_url("2601.00004v1")]
     );
-    // One second between request starts (the mocks answer instantly, so each
-    // gap is exactly one interval)…
+    // One second between request starts, not one second after each answer
+    // (which would give [0, 1300, 2600])…
     let times: Vec<i64> = log.iter().map(|c| c.at - NOW).collect();
     assert_eq!(times, [0, 1000, 2000]);
-    // …and the chunk then waits out the interval after its last request.
-    assert_eq!(*sleeps.borrow(), [Duration::from_millis(1000); 3]);
+    // …so each wait is the interval minus the 300 ms the previous request took,
+    // and the chunk then waits out the interval after its last request.
+    assert_eq!(*sleeps.borrow(), [Duration::from_millis(700); 3]);
 
     assert_eq!(mgr.get("hexagon", "2601.00002v1").unwrap()["title"], "Two, v1");
     assert_eq!(mgr.get("hexagon", "2601.00004v1").unwrap()["title"], "Four, v1");

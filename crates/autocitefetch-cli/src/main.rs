@@ -7,10 +7,11 @@
 //! A thin front end over [`CitationManager`] wired to the blocking
 //! [`autocitefetch_std`] backends. Everything interesting — routing, chunking,
 //! rate limiting, retry, chaining, the cache — lives in the libraries; this
-//! crate only turns command-line flags into registered sources and a citation
-//! list into a JSON array.
+//! crate only turns command-line flags into registered sources (the six
+//! built-ins, one per [`SourceKind`]: `arxiv`, `doi`, `hexagon`, `github`,
+//! `bib`, and `manual`) and a citation list into a JSON array.
 //!
-//! Three shapes are worth knowing about when reading this file.
+//! A few things are worth knowing about when reading this file.
 //!
 //! **No async runtime.** The async `std` backends (the fetcher and the timer)
 //! are *blocking-in-a-future*: each does its work on the first poll and returns
@@ -21,14 +22,15 @@
 //!
 //! **Two-phase retrieval.** [`CitationManager::retrieve`] populates the cache
 //! and returns only a failure report; [`CitationManager::get`] reads items back
-//! (following arXiv → DOI chains). A citation can therefore fail in two
-//! places, and both are reported.
+//! (following arXiv → DOI and Hexagon → DOI chains). A citation can therefore
+//! fail in two places, and both are reported.
 //!
 //! **What the cache keeps.** `.citations.jsonl` holds what each source
 //! returned, minus `reference` and `abstract` unless `--keep-references` /
 //! `--keep-abstract` ask for them. The other options — `--drop-field`,
-//! `--arxiv-doi-overrides`, `--no-arxiv-chaining` — apply when items are read
-//! back, so they never change the file and take effect at once.
+//! `--arxiv-doi-overrides`, `--no-arxiv-chaining`, `--no-hexagon-chaining` —
+//! apply when items are read back, so they never change the file and take
+//! effect at once.
 //!
 //! **The cache is a directory of files, not one file.** While a run is in
 //! progress the committable `.citations.jsonl` is joined by
@@ -40,6 +42,15 @@
 //! it, so a finished run leaves only `.citations.jsonl` in the user's working
 //! directory; the ignore rule covers the in-flight files and anything a crash
 //! strands.
+//!
+//! **The GitHub token comes from the environment.** `GITHUB_TOKEN`, when set,
+//! is handed to [`GithubSource::with_token`]. It is read from the environment
+//! rather than from a flag because a command line is visible to the other
+//! users of the machine. The source sends it to api.github.com and
+//! raw.githubusercontent.com only. When a `github:` citation fails on the
+//! GitHub API's rate limit and no token is set, the tool adds a line that
+//! points to `GITHUB_TOKEN`: the core's message names
+//! [`GithubSource::with_token`], which a user of the tool cannot call.
 
 mod batching;
 mod cli;
@@ -55,12 +66,14 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use autocitefetch::report::{Reporter, ThrottledReporter};
-use autocitefetch::source::{ArxivSource, BibliographyFileSource, DoiSource, ManualSource};
-use autocitefetch::{CitationManager, CslValue, StoragePolicy};
+use autocitefetch::source::{
+    ArxivSource, BibliographyFileSource, DoiSource, GithubSource, HexagonSource, ManualSource,
+};
+use autocitefetch::{CitationManager, CiteFailure, CslValue, StoragePolicy};
 use autocitefetch_std::{BlockingTimer, SingleFileCacheStore, SystemClock, UreqFetcher};
 use clap::Parser;
 
-use crate::cli::{Cli, SourceKind};
+use crate::cli::{Cli, Format, SourceKind};
 use crate::progress::StderrReporter;
 
 /// Program name used to prefix everything written to stderr.
@@ -72,6 +85,9 @@ pub const PROG: &str = "autocitefetch";
 /// put a line between every pair of requests. `-vv` drops the throttle: if you
 /// asked for every request you want every counter too.
 const PROGRESS_GAP: Duration = Duration::from_millis(1000);
+
+/// The environment variable holding the GitHub token of the `github` source.
+const GITHUB_TOKEN_VAR: &str = "GITHUB_TOKEN";
 
 /// Every citation resolved.
 const EXIT_OK: u8 = 0;
@@ -115,7 +131,15 @@ fn run(cli: &Cli) -> Result<usize, String> {
         return Ok(0);
     }
 
-    let manager = build_manager(cli, &sources)?;
+    // Read once, here: whether the `github` source has a token also decides
+    // the rate-limit hint after the report.
+    let github_token = if sources.contains(&SourceKind::Github) {
+        github_token()
+    } else {
+        None
+    };
+    let github_has_token = github_token.is_some();
+    let manager = build_manager(cli, &sources, github_token)?;
 
     if cli.verbose > 0 {
         note(&format!(
@@ -151,6 +175,12 @@ fn run(cli: &Cli) -> Result<usize, String> {
                 failure.prefix, failure.key, failure.message
             )),
         }
+    }
+    if github_rate_limited_without_token(&report.failures, github_has_token) {
+        warn(&format!(
+            "set the environment variable {GITHUB_TOKEN_VAR} to a GitHub token to raise \
+             the GitHub API rate limit (see --help)"
+        ));
     }
 
     // Phase 2: read the items back, following chains. `get` can fail
@@ -199,10 +229,11 @@ fn run(cli: &Cli) -> Result<usize, String> {
 }
 
 /// Assemble the manager: `std` backends plus one registered source per enabled
-/// [`SourceKind`].
+/// [`SourceKind`]. `github_token` authenticates the `github` source.
 fn build_manager(
     cli: &Cli,
     sources: &[SourceKind],
+    github_token: Option<String>,
 ) -> Result<CitationManager<UreqFetcher, SingleFileCacheStore, SystemClock, BlockingTimer>, String> {
     // `.citations` rather than the library default `citations`: the cache lands
     // in the user's working directory, so every file it creates should be
@@ -222,8 +253,9 @@ fn build_manager(
     };
 
     // A prefix is a *binding* the manager holds, not something a source
-    // declares, so this is where the CLI's fixed `arxiv:`/`doi:`/`bib:`/
-    // `manual:` vocabulary is decided — `SourceKind::prefix` is the whole of it.
+    // declares, so this is where the CLI's fixed `arxiv:`/`doi:`/`hexagon:`/
+    // `github:`/`bib:`/`manual:` vocabulary is decided — `SourceKind::prefix`
+    // is the whole of it.
     let mut manager = CitationManager::new(fetcher, store, SystemClock, BlockingTimer)
         // `--drop-field`: removed from the output only; the cache is untouched.
         .with_dropped_csl_fields(cli.drop_field.iter().cloned())
@@ -235,6 +267,8 @@ fn build_manager(
         manager = match kind {
             SourceKind::Arxiv => manager.register(prefix, build_arxiv(cli)?),
             SourceKind::Doi => manager.register(prefix, DoiSource::new()),
+            SourceKind::Hexagon => manager.register(prefix, build_hexagon(cli)),
+            SourceKind::Github => manager.register(prefix, build_github(github_token.clone())),
             SourceKind::Bib => manager.register(
                 prefix,
                 BibliographyFileSource::new(cli.bib.iter().cloned())
@@ -294,6 +328,70 @@ fn build_arxiv(cli: &Cli) -> Result<ArxivSource, String> {
     Ok(source)
 }
 
+/// The `hexagon` source, with `--no-hexagon-chaining` applied. As for
+/// [`build_arxiv`], a record with a DOI chains to `SourceKind::Doi`'s prefix,
+/// named here explicitly.
+fn build_hexagon(cli: &Cli) -> HexagonSource {
+    let doi_prefix = (!cli.no_hexagon_chaining).then(|| SourceKind::Doi.prefix());
+    HexagonSource::new().chain_dois_to(doi_prefix)
+}
+
+/// The `github` source, authenticated with `token` when there is one.
+///
+/// A `CITATION.cff` is YAML, and the `no_std` core has no YAML decoder, so the
+/// source takes the YAML parser of [`formats`] — the same one `--bib-format
+/// yaml` uses.
+fn build_github(token: Option<String>) -> GithubSource {
+    let source = GithubSource::new(formats::parser_for(Format::Yaml));
+    match token {
+        Some(token) => source.with_token(token),
+        None => source,
+    }
+}
+
+/// The token in `GITHUB_TOKEN` (see [`github_token_from`]), with a warning
+/// when the variable holds a value that cannot be a token.
+fn github_token() -> Option<String> {
+    github_token_from(std::env::var_os(GITHUB_TOKEN_VAR)).unwrap_or_else(|()| {
+        warn(&format!(
+            "{GITHUB_TOKEN_VAR} holds characters a GitHub token cannot have; \
+             the `github` source runs without a token"
+        ));
+        None
+    })
+}
+
+/// The token a `GITHUB_TOKEN` value holds, trimmed: `Ok(None)` when the
+/// variable is unset or blank, and `Err(())` when the value has a character no
+/// GitHub token has (anything but visible ASCII once trimmed, or a value that
+/// is not Unicode).
+///
+/// [`GithubSource::with_token`] ignores such a value too, for the same reason:
+/// an HTTP client may reject the header value with an error that quotes it,
+/// and the token must not end up in a message. Checking here as well lets the
+/// tool say why it runs without a token.
+fn github_token_from(value: Option<std::ffi::OsString>) -> Result<Option<String>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.to_str().map(str::trim) {
+        Some("") => Ok(None),
+        Some(token) if token.bytes().all(|b| b.is_ascii_graphic()) => Ok(Some(token.to_string())),
+        _ => Err(()),
+    }
+}
+
+/// Whether some `github:` citation failed on the GitHub API's rate limit while
+/// the source had no token. The core's message for it names
+/// [`GithubSource::with_token`], which a user of this tool cannot call, so
+/// [`run`] then points to `GITHUB_TOKEN` instead.
+fn github_rate_limited_without_token(failures: &[CiteFailure], has_token: bool) -> bool {
+    !has_token
+        && failures.iter().any(|f| {
+            f.prefix == SourceKind::Github.prefix() && f.message.contains("rate limit")
+        })
+}
+
 /// Point out options that will quietly do nothing, and citations that cannot
 /// possibly resolve, *before* spending a rate-limited fetch round on them.
 fn warn_about_unusable_options(cli: &Cli, cites: &[(String, String)], sources: &[SourceKind]) {
@@ -310,6 +408,9 @@ fn warn_about_unusable_options(cli: &Cli, cites: &[(String, String)], sources: &
         && (cli.arxiv_doi_overrides.is_some() || cli.no_arxiv_chaining)
     {
         warn("the `arxiv` source is disabled; its options will be ignored");
+    }
+    if !enabled(SourceKind::Hexagon) && cli.no_hexagon_chaining {
+        warn("the `hexagon` source is disabled; --no-hexagon-chaining will be ignored");
     }
     for spec in &cli.refresh_batching {
         if !enabled(spec.source) {
@@ -389,4 +490,244 @@ fn block_on<F: Future>(fut: F) -> F::Output {
         std::thread::yield_now();
     }
     panic!("future did not complete (a backend unexpectedly pended — this driver only works with blocking backends)");
+}
+
+#[cfg(test)]
+mod tests {
+    //! The `github` source as this binary wires it: a real YAML `CITATION.cff`
+    //! decoded by [`formats`], end to end through a manager, with a mock
+    //! fetcher (the core's own tests can only write their fixtures in JSON: it
+    //! has no YAML decoder); the reading of `GITHUB_TOKEN`; and the hint that
+    //! points to it when the GitHub API's rate limit is hit.
+
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use autocitefetch::cachette::MemoryStore;
+    use autocitefetch::{
+        BoxFuture, Clock, FetchError, Fetcher, Request, Response, StoreCache, Timer, Timestamp,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    /// One request as the fetcher saw it: its URL and its headers.
+    type Call = (String, HashMap<String, String>);
+
+    /// A route: the status, the response headers, and the body.
+    type Route = (u16, Vec<(String, String)>, Vec<u8>);
+
+    /// A URL → [`Route`] table that records each request. An unrouted URL is a
+    /// fetch error, so an unexpected request fails the test instead of looking
+    /// like a 404.
+    struct MockFetcher {
+        routes: HashMap<String, Route>,
+        calls: Rc<RefCell<Vec<Call>>>,
+    }
+
+    impl Fetcher for MockFetcher {
+        fn fetch(&self, req: Request) -> BoxFuture<'_, Result<Response, FetchError>> {
+            let headers = req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.calls.borrow_mut().push((req.url.clone(), headers));
+            let result = match self.routes.get(&req.url) {
+                Some((status, headers, body)) => Ok(Response {
+                    status: *status,
+                    headers: headers.iter().cloned().collect(),
+                    body: body.clone(),
+                }),
+                None => Err(FetchError::Other(format!("no route for {}", req.url))),
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1_000_000_000_000)
+        }
+    }
+
+    struct InstantTimer;
+    impl Timer for InstantTimer {
+        fn sleep(&self, _dur: Duration) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// A software `CITATION.cff` written the way people write them: block
+    /// mappings, a list of authors (one with a name particle, one an entity),
+    /// an unquoted date, and a folded (`>-`) abstract.
+    const CITATION_CFF: &str = "\
+cff-version: 1.2.0
+message: If you use this software, please cite it as below.
+type: software
+title: Example Toolkit
+authors:
+  - family-names: Doe
+    given-names: Jane
+    orcid: https://orcid.org/0000-0000-0000-0000
+  - family-names: Beethoven
+    given-names: Ludwig
+    name-particle: van
+  - name: The Example Consortium
+    website: https://example.org
+version: 2.1.0
+doi: 10.5281/zenodo.1234567
+date-released: 2021-08-09
+license: MIT
+keywords:
+  - citations
+  - CSL-JSON
+abstract: >-
+  A toolkit that does
+  several things,
+  in one place.
+";
+
+    const RAW_URL: &str =
+        "https://raw.githubusercontent.com/example-org/example-toolkit/HEAD/CITATION.cff";
+
+    /// Resolve `github:<key>` with the source [`build_github`] makes for
+    /// `token`, against a fetcher that serves [`CITATION_CFF`] at [`RAW_URL`].
+    /// Answers the item `get` reads back and the requests made.
+    fn resolve(key: &str, token: Option<&str>) -> (CslValue, Vec<Call>) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let route = (200, Vec::new(), CITATION_CFF.as_bytes().to_vec());
+        let fetcher = MockFetcher {
+            routes: HashMap::from([(RAW_URL.to_string(), route)]),
+            calls: calls.clone(),
+        };
+        // Keep the abstract, to see the folded scalar arrive.
+        let store = StoreCache::new(MemoryStore::new()).with_policy(StoragePolicy {
+            keep_abstract: true,
+            ..StoragePolicy::default()
+        });
+        let prefix = SourceKind::Github.prefix();
+        let manager = CitationManager::new(fetcher, store, FixedClock, InstantTimer)
+            .register(prefix, build_github(token.map(String::from)))
+            .unwrap();
+        let report = block_on(manager.retrieve(&[(prefix.into(), key.into())])).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        let item = manager.get(prefix, key).unwrap();
+        (item, calls.take())
+    }
+
+    #[test]
+    fn a_yaml_citation_cff_resolves_to_csl() {
+        // Mixed case: owner and repository are folded to one cache id.
+        let (item, calls) = resolve("Example-Org/Example-Toolkit", None);
+        assert_eq!(
+            item,
+            json!({
+                "id": "github:example-org/example-toolkit",
+                "type": "software",
+                "title": "Example Toolkit",
+                "author": [
+                    {"family": "Doe", "given": "Jane"},
+                    {"family": "Beethoven", "given": "Ludwig", "non-dropping-particle": "van"},
+                    {"literal": "The Example Consortium"},
+                ],
+                "version": "2.1.0",
+                "DOI": "10.5281/zenodo.1234567",
+                "issued": {"date-parts": [[2021, 8, 9]]},
+                "keyword": "citations, CSL-JSON",
+                "abstract": "A toolkit that does several things, in one place.",
+                // The file names no URL: the repository's page.
+                "URL": "https://github.com/example-org/example-toolkit",
+                "github_repository": "example-org/example-toolkit",
+            })
+        );
+        // One request, to the raw file host, and no token without one.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, RAW_URL);
+        assert!(!calls[0].1.contains_key("authorization"));
+    }
+
+    #[test]
+    fn the_token_is_sent_when_given() {
+        let (item, calls) = resolve("example-org/example-toolkit", Some("ghp_t0ken"));
+        assert_eq!(item["title"], "Example Toolkit");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1.get("authorization").map(String::as_str),
+            Some("Bearer ghp_t0ken")
+        );
+    }
+
+    /// `GITHUB_TOKEN` is trimmed; unset or blank means no token; a value with
+    /// any other character than visible ASCII, or that is not Unicode, is
+    /// rejected (and [`github_token`] warns). The process environment is not
+    /// touched: it is global to the test process.
+    #[test]
+    fn github_token_values() {
+        use std::ffi::OsString;
+        let token = |value: &str| github_token_from(Some(OsString::from(value)));
+        assert_eq!(github_token_from(None), Ok(None));
+        assert_eq!(token(""), Ok(None));
+        assert_eq!(token("   "), Ok(None));
+        assert_eq!(token(" ghp_x \n"), Ok(Some("ghp_x".to_string())));
+        for bad in ["a b", "ghp\nx", "tök", "ghp\0x"] {
+            assert_eq!(token(bad), Err(()), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert_eq!(github_token_from(Some(OsString::from_vec(vec![0xff]))), Err(()));
+        }
+    }
+
+    /// Retrieve `github:example-org/no-cff`, which has no `CITATION.cff`, from
+    /// a rate-limited API with the source [`build_github`] makes for `token`;
+    /// answer the report's failures.
+    fn rate_limited_failures(token: Option<&str>) -> Vec<CiteFailure> {
+        let limited = vec![("x-ratelimit-remaining".to_string(), "0".to_string())];
+        let fetcher = MockFetcher {
+            routes: HashMap::from([
+                (
+                    "https://raw.githubusercontent.com/example-org/no-cff/HEAD/CITATION.cff".to_string(),
+                    (404, Vec::new(), Vec::new()),
+                ),
+                (
+                    "https://api.github.com/repos/example-org/no-cff".to_string(),
+                    (403, limited, br#"{"message": "API rate limit exceeded"}"#.to_vec()),
+                ),
+            ]),
+            calls: Rc::new(RefCell::new(Vec::new())),
+        };
+        let store = StoreCache::new(MemoryStore::new());
+        let prefix = SourceKind::Github.prefix();
+        let manager = CitationManager::new(fetcher, store, FixedClock, InstantTimer)
+            .register(prefix, build_github(token.map(String::from)))
+            .unwrap();
+        let cites = [(prefix.to_string(), "example-org/no-cff".to_string())];
+        block_on(manager.retrieve(&cites)).unwrap().failures
+    }
+
+    /// The `GITHUB_TOKEN` hint follows a rate-limited `github:` failure when
+    /// there is no token, and nothing else.
+    #[test]
+    fn the_rate_limit_hint_points_to_github_token() {
+        let failures = rate_limited_failures(None);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(github_rate_limited_without_token(&failures, false), "{failures:?}");
+
+        // With a token, a token is no remedy.
+        let failures = rate_limited_failures(Some("ghp_t0ken"));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(!github_rate_limited_without_token(&failures, true));
+
+        // Another failure of the `github` source, or another source's rate
+        // limit, is not the GitHub API's rate limit.
+        let failure = |prefix: &str, message: &str| CiteFailure {
+            prefix: prefix.into(),
+            key: "k".into(),
+            message: message.into(),
+            origin: None,
+        };
+        let not_found = failure("github", "source error: GitHub repository `o/r` not found");
+        assert!(!github_rate_limited_without_token(&[not_found], false));
+        let other = failure("doi", "fetch error: rate limited by doi.org");
+        assert!(!github_rate_limited_without_token(&[other], false));
+    }
 }

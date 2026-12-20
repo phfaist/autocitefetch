@@ -19,6 +19,12 @@ pub enum SourceKind {
     Arxiv,
     /// `doi:10.1103/PhysRev.47.777` — doi.org content negotiation.
     Doi,
+    /// `hexagon:2612.04971`, `hexagon:2612.04971v2` — the Hexagon Atom API
+    /// (chains to `doi` when a record has a DOI).
+    Hexagon,
+    /// `github:owner/repo`, `github:owner/repo#ref` — the repository's
+    /// CITATION.cff, or a plain "GitHub repository …" citation without one.
+    Github,
     /// `bib:knuth1984` — the `--bib` bibliography files.
     Bib,
     /// `manual:Einstein, A. (1935)` — the key *is* the formatted citation text.
@@ -27,9 +33,11 @@ pub enum SourceKind {
 
 impl SourceKind {
     /// Every source, in the order they are listed in `--help`.
-    pub const ALL: [SourceKind; 4] = [
+    pub const ALL: [SourceKind; 6] = [
         SourceKind::Arxiv,
         SourceKind::Doi,
+        SourceKind::Hexagon,
+        SourceKind::Github,
         SourceKind::Bib,
         SourceKind::Manual,
     ];
@@ -39,13 +47,16 @@ impl SourceKind {
         match self {
             SourceKind::Arxiv => "arxiv",
             SourceKind::Doi => "doi",
+            SourceKind::Hexagon => "hexagon",
+            SourceKind::Github => "github",
             SourceKind::Bib => "bib",
             SourceKind::Manual => "manual",
         }
     }
 }
 
-/// How to parse a `--bib` file or the `--arxiv-doi-overrides` file.
+/// How to parse a `--bib` file or the `--arxiv-doi-overrides` file. (The
+/// `github` source always decodes a `CITATION.cff` as `Yaml`.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Format {
     /// Try JSON first, fall back to YAML. YAML is *almost* a JSON superset,
@@ -75,12 +86,22 @@ Resolved entries are cached in `.citations.jsonl` in the current directory (see
 files the cache needs. Only `.citations.jsonl` is worth committing to version
 control; gitignoring `._.citations*` covers everything else.
 
+A `github:` citation reads the repository's CITATION.cff from
+raw.githubusercontent.com. When there is none, the GitHub REST API is asked
+whether the repository (and the ref) exists, and without a token it allows 60
+requests per hour. Set the environment variable GITHUB_TOKEN to a GitHub token
+to raise the limit (to 5000 requests per hour for a personal access token; the
+GITHUB_TOKEN of a GitHub Actions workflow gets 1000 per repository) and to read
+the private repositories the token can access. The token is sent to
+api.github.com and raw.githubusercontent.com only.
+
 Exit status: 0 if every citation resolved, 1 if some did not (the rest are
 still written out), 2 on a fatal error.",
     after_help = "\
 Examples:
   printf 'arxiv:1211.1037\\ndoi:10.1103/PhysRev.47.777\\n' | autocitefetch
   autocitefetch cites.txt --disable manual -o refs.json
+  autocitefetch --cite hexagon:2612.04971 --cite github:phfaist/autocitefetch
   autocitefetch --cite bib:knuth1984 --bib refs.yaml --enable bib"
 )]
 pub struct Cli {
@@ -135,6 +156,11 @@ pub struct Cli {
     /// doi.org.
     #[arg(long)]
     pub no_arxiv_chaining: bool,
+
+    /// Keep Hexagon metadata instead of chaining Hexagon records that have a
+    /// DOI to doi.org.
+    #[arg(long)]
+    pub no_hexagon_chaining: bool,
 
     /// Markup format the `manual:` citation texts are written in.
     ///

@@ -380,7 +380,6 @@ async fn load_override_file(
     Ok(map)
 }
 
-
 /// Resolve one requested key against the parsed feed entries.
 ///
 /// The manager has already trimmed surrounding whitespace (this source's

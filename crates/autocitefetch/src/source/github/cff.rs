@@ -5,7 +5,7 @@
 //!
 //! * **What is cited.** When `preferred-citation` is a mapping, it is the
 //!   citation, as in GitHub's "Cite this repository". It is a CFF *reference*
-//!   (an article, a book, …) describing another work than the software, so
+//!   (an article, a book, …) describing a work other than the software, so
 //!   none of the root's fields (the software's version, authors, DOI, or
 //!   repository URL) is mixed into it. Otherwise the root is the citation, as
 //!   `software`, or `dataset` when its `type` says so. (citation-js converts

@@ -1,8 +1,8 @@
 # Autocitefetch
 
 Automatic retrieval of bibliographic citations from multiple sources
-(arXiv, doi.org, local bibliography files, manual entries, …) into a canonical
-CSL-JSON representation.
+(arXiv, doi.org, Hexagon, GitHub repositories, local bibliography files, manual
+entries, …) into a canonical CSL-JSON representation.
 
 **Experimental development status:** This crate is still experimental and under
 active development; you can expect its API to change.
@@ -44,8 +44,14 @@ read as one `prefix:key` string per line.  Usage:
 ```sh
 $ printf 'arxiv:1211.1037\ndoi:10.1103/PhysRev.47.777\n' | autocitefetch
 $ autocitefetch cites.txt --bib refs.yaml -o bibliography.json
+$ autocitefetch --cite hexagon:2612.04971 --cite github:phfaist/autocitefetch
 $ autocitefetch --cite bib:knuth1984 --bib refs.yaml --enable bib
 ```
+
+The prefixes are those of the built-in sources listed below: `arxiv`, `doi`,
+`hexagon`, `github`, `bib`, and `manual`. For `github:` citations, set the
+environment variable `GITHUB_TOKEN` to a GitHub token to raise the GitHub API
+rate limit (see below).
 
 Run `autocitefetch --help` for information about options.
 
@@ -92,16 +98,52 @@ prefix, it queries the corresponding citation source.
 The prefix is a non-empty string that may not contain the character `':'`.
 
 
+### Built-in sources
+
+The prefixes shown are the conventional ones, which the command-line tool uses.
+
+| Source | Example keys | Citation |
+|---|---|---|
+| `ArxivSource` | `arxiv:1211.1037`, `arxiv:1211.1037v2`, `arxiv:quant-ph/0406196` | the arXiv Atom API; a paper with a related DOI is chained to it (see "Chaining") |
+| `DoiSource` | `doi:10.1103/PhysRev.47.777` | the CSL-JSON doi.org serves for the DOI |
+| `HexagonSource` | `hexagon:2612.04971`, `hexagon:2612.04971v2` | a preprint on [Hexagon](https://hexagonmath.org/), through its arXiv-compatible Atom API; a record with a DOI is chained to it, as for arXiv |
+| `GithubSource` | `github:owner/repo`, `github:owner/repo#v1.0` | a GitHub repository's `CITATION.cff`, else a plain citation of the repository |
+| `BibliographyFileSource` | `bib:knuth1984` | an entry of JSON (or, with a host parser, YAML) bibliography files, local or remote |
+| `ManualSource` | `manual:A. Einstein et al., Phys. Rev. 47, 777 (1935)` | the key is the formatted citation text |
+
+A versionless arXiv or Hexagon key cites the paper (its latest version); a key
+with a version, `…vN`, cites that version.
+
+A `github:` key is `owner/repo`, for the repository at its default branch, or
+`owner/repo#ref`, where `ref` is the name of a branch or a tag, or a commit SHA
+(not `HEAD` or a spelling such as `refs/heads/main` or `tags/v1.0`). The
+citation is the repository's `CITATION.cff` (its `preferred-citation`, when it
+has one, as in GitHub's "Cite this repository"). A repository without a
+`CITATION.cff` is cited as "GitHub repository Owner/Repo", followed by "(branch
+X)", "(tag X)", or "(commit abcdef1)" for a key with a ref, with a link to the
+repository, the branch or tag, or the commit. Telling a repository without a
+`CITATION.cff` from one that does not exist takes the GitHub REST API, which
+allows 60 requests per hour without a token; a token raises the limit (to 5000
+for a personal access token; the `GITHUB_TOKEN` of a GitHub Actions workflow
+gets 1000 per repository), through `GithubSource::with_token`, or the
+environment variable `GITHUB_TOKEN` for the command-line tool. The token is
+sent to `api.github.com` and `raw.githubusercontent.com` only. `CITATION.cff`
+is YAML, which the `no_std` core does not decode: `GithubSource::new` takes the
+host's YAML decoder.
+
+
 ### Chaining
 
 Some arXiv entries have a corresponding "Related DOI", meaning that the paper
-preprint was published in some publication venue.  *autocitefetch* caches the
+preprint was published in some publication venue (Hexagon records can carry a
+DOI too, and are chained the same way, with the same choice of prefix or no
+chaining; the per-paper DOI overrides are arXiv's only).  *autocitefetch* caches the
 arXiv metadata of such an entry, with its DOI; when the citation is read, the
 arXiv source *chains* it to the `doi` prefix, so that the citation resolves to
 the full entry of the published version, which the DOI source downloads
 (`Source::interpret` answers `Interpreted::Chained`).  This behavior is fully
-configurable — a different prefix instead of `doi`, no chaining at all, or
-per-paper DOI overrides — and since it applies on read, changing it takes
+configurable — a different prefix instead of `doi`, no chaining at all, or,
+for arXiv, per-paper DOI overrides — and since it applies on read, changing it takes
 effect at once for every cached entry.
 
 The manager's retrieval loop discovers chained targets and fetches them.
@@ -159,10 +201,10 @@ whole rate-limited request on a handful of stale entries, a source can *defer*
 small amounts of refresh work (serving the cached copies meanwhile, for a
 bounded time), and *top up* a request that goes out anyway with entries that
 are nearly due. Each source declares a default (`Source::refresh_batching`;
-the arXiv and DOI sources batch, a custom source is eager); the host can
-override it per prefix with `CitationManager::with_refresh_batching`, or on the
-command line with `--refresh-batching PREFIX:SETTINGS` (e.g. `arxiv:min=50`,
-`doi:eager`).
+the arXiv, Hexagon, DOI, and GitHub sources batch, a custom source is eager);
+the host can override it per prefix with
+`CitationManager::with_refresh_batching`, or on the command line with
+`--refresh-batching PREFIX:SETTINGS` (e.g. `arxiv:min=50`, `doi:eager`).
 
 
 ### Progress reporting
@@ -175,7 +217,9 @@ Callers can be informed of progress of the citation fetching by registering a
 
 ```rust,ignore
 use autocitefetch::{CitationManager, StoragePolicy};
-use autocitefetch::source::{ArxivSource, DoiSource, ManualSource, BibliographyFileSource};
+use autocitefetch::source::{
+    ArxivSource, BibliographyFileSource, DoiSource, GithubSource, HexagonSource, ManualSource,
+};
 use autocitefetch_std::{BlockingTimer, SingleFileCacheStore, SystemClock, UreqFetcher};
 
 // Synchronous, like every cache operation. Keep abstracts in the cache.
@@ -187,6 +231,9 @@ let store = SingleFileCacheStore::new(".citecache")?
 let mgr = CitationManager::new(UreqFetcher::default(), store, SystemClock::new(), BlockingTimer)
     .register("arxiv", ArxivSource::new())?
     .register("doi", DoiSource::new())?
+    .register("hexagon", HexagonSource::new())?
+    // CITATION.cff is YAML: the host supplies the decoder.
+    .register("github", GithubSource::new(|b| serde_yaml_ng::from_slice(b).map_err(|e| e.to_string())))?
     .register("manual", ManualSource::new("flm"))?
     .register("bib", BibliographyFileSource::new(["file:refs.json".into()]))?
     // Same source type, second prefix, different files — nothing special needed.

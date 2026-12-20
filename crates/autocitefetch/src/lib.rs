@@ -10,8 +10,9 @@
 //! # Model
 //!
 //! A citation is a `(prefix, key)` pair, e.g. `("arxiv", "1211.1037")`. The
-//! prefix selects a [`source::Source`] (arXiv API, doi.org, a manual
-//! entry, a local bibliography file, …). Retrieval is two-phase:
+//! prefix selects a [`source::Source`] (the arXiv API, doi.org, the Hexagon
+//! API, a GitHub repository's `CITATION.cff`, a manual entry, a local
+//! bibliography file, …). Retrieval is two-phase:
 //!
 //! 1. [`CitationManager::retrieve`] — async; routes each key to its source,
 //!    fetches (chunked + rate-limited), and writes results to the cache.
@@ -20,6 +21,18 @@
 //!    from the cached items at read time ([`Source::interpret`]).
 //!
 //! CSL-JSON items are represented as dynamic [`CslValue`]s (serde_json).
+//!
+//! # Sources
+//!
+//! The built-in sources are in [`source`]: [`ArxivSource`](source::ArxivSource),
+//! [`DoiSource`](source::DoiSource), [`HexagonSource`](source::HexagonSource),
+//! [`GithubSource`](source::GithubSource),
+//! [`BibliographyFileSource`](source::BibliographyFileSource), and
+//! [`ManualSource`](source::ManualSource). The host registers each under a
+//! prefix of its choosing. A source that reads a format other than JSON (a
+//! YAML `CITATION.cff`, a YAML bibliography) takes the host's decoder, a
+//! [`FormatParser`](source::FormatParser), so the core depends on no format
+//! crate.
 //!
 //! # Storage
 //!

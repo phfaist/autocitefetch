@@ -25,8 +25,19 @@
 //! obeys the rules of `git check-ref-format` that matter for building a URL: it
 //! is non-empty, has no whitespace or control character, none of
 //! `~ ^ : ? * [ \`, no `..` and no `@{`, and no `/`-separated component that is
-//! empty (so no leading, trailing, or doubled `/`) or that starts with `.`. A
-//! key that breaks these rules can never resolve, so it is
+//! empty (so no leading, trailing, or doubled `/`) or that starts with `.`.
+//!
+//! The ref is also not `HEAD` or `@`, and does not start with `refs/`,
+//! `heads/`, or `tags/`. Git and the API read these as other spellings of a
+//! ref that has a name of its own: `HEAD` and `@` of the default branch, which
+//! `owner/repo` already names, and `refs/heads/x`, `heads/x`, `refs/tags/x`,
+//! and `tags/x` of the branch or tag `x` (git resolves `heads/x` to
+//! `refs/heads/x` before it looks for a branch named `heads/x`). Accepting them
+//! would give one citation a second cache id, and the fallback item would
+//! label them wrongly: the API's `commits/{ref}` resolves them without saying
+//! what kind of ref it found (see "Retrieval").
+//!
+//! A key that breaks these rules can never resolve, so it is
 //! [`Outcome::Missing`], and nothing is sent.
 //!
 //! **Normalization.** [`Source::normalize_key`] trims the key, then
@@ -46,9 +57,9 @@
 //!    with `HEAD` (the default branch) when the key has no ref, and the ref
 //!    percent-encoded per path segment. raw.githubusercontent.com is not
 //!    subject to the rate limit of the REST API, so the common case, a
-//!    repository with a `CITATION.cff`, costs one unmetered request. A 2xx body
-//!    is decoded with the host's parser and converted (see "Citation File
-//!    Format" below).
+//!    repository with a `CITATION.cff`, takes one request and no REST API
+//!    request. A 2xx body is decoded with the host's parser and converted (see
+//!    "Citation File Format" below).
 //! 2. A 404 says only that *something* is absent: the file, the ref, or the
 //!    repository; raw.githubusercontent.com does not tell them apart. The REST
 //!    API (`https://api.github.com`) decides:
@@ -56,15 +67,24 @@
 //!      exists, 404 that it does not;
 //!    * with a ref that looks like a commit SHA (7–40 hex digits),
 //!      `GET /repos/{owner}/{repo}/commits/{ref}` first. A 200 whose `sha`
-//!      starts with the ref is a **commit**. Any other 200 is a branch or a tag
-//!      whose name merely looks hexadecimal, and `GET …/branches/{ref}` tells
-//!      which: 200 is a **branch**, 404 a **tag**;
+//!      starts with the ref is a **commit**. When the ref abbreviates that SHA,
+//!      the file is requested from raw.githubusercontent.com once more, at the
+//!      full SHA, and a 2xx there is converted as in step 1: that host does not
+//!      resolve every abbreviation of an existing commit (in a large
+//!      repository, a 7-digit prefix of a commit can answer 404 there while
+//!      longer prefixes of it resolve), so the first 404 may have been about
+//!      the ref, not the file. Any other 200 is a branch or a tag whose name
+//!      merely looks hexadecimal, and `GET …/branches/{ref}` tells which: 200
+//!      is a **branch**, 404 a **tag**;
 //!    * with any other ref, `GET …/branches/{ref}` first (200: a **branch**),
 //!      and on a 404 `GET …/commits/{ref}`: a 200 there is a **tag**, since
-//!      the ref is no branch and does not look like a SHA;
+//!      the ref is no branch, does not look like a SHA, and is none of the
+//!      other spellings that "Keys" rules out;
 //!    * `commits/{ref}` answers 422 when the repository exists but the ref does
 //!      not, and 404 when the repository does not exist. Both are
-//!      [`Outcome::Missing`], with a message that says which.
+//!      [`Outcome::Missing`], with a message that says which. For an
+//!      abbreviated SHA, the message adds that the abbreviation can be
+//!      ambiguous in a large repository and that a longer one may resolve.
 //!
 //!    The canonical `Owner/Repo` is read from the response (`full_name`,
 //!    `_links.html`, or `html_url`); if the response lacks it, the key's
@@ -89,12 +109,13 @@
 //! hour; a request over the limit answers 403 or 429 with
 //! `x-ratelimit-remaining: 0`. That is never read as "absent", and its message
 //! says that a token raises the limit ([`GithubSource::with_token`]: 5000
-//! requests per hour).
+//! requests per hour for a personal access token).
 //!
-//! The requests of one key (at most three: the file, then one or two API
-//! calls) are made one after the other, with no pacing between them: they go
-//! to two different hosts, and the API calls are at most two. The driver paces
-//! the keys ([`Source::min_interval`]: one second).
+//! The requests of one key (at most three: the file, then two API calls, or
+//! one API call and the file again at the full SHA) are made one after the
+//! other, with no pacing between them: they go to two different hosts, and at
+//! most two go to the API. The driver paces the keys
+//! ([`Source::min_interval`]: one second).
 //!
 //! # Citation File Format
 //!
@@ -141,6 +162,12 @@
 //! the source redacts it. Whether a redirect carries the header to another
 //! host is the [`Fetcher`](crate::fetch::Fetcher)'s policy (ureq, under the
 //! bundled `UreqFetcher`, drops `authorization` on every redirect).
+//!
+//! The token is trimmed, and ignored unless what is left is non-empty visible
+//! ASCII. That is not only tidiness: an HTTP client may refuse a header value
+//! with, say, a newline or a non-ASCII character, and ureq's error for it
+//! quotes the whole header line, so such a token would reach the failure
+//! message of every key. No GitHub token has such a character.
 
 mod cff;
 
@@ -187,7 +214,8 @@ const MIN_INTERVAL_MS: u64 = 1000;
 pub struct GithubSource {
     /// Decodes `CITATION.cff` (YAML) into a JSON value.
     parser: FormatParser,
-    /// Sent as `authorization: Bearer …` to the two GitHub hosts. Never blank.
+    /// Sent as `authorization: Bearer …` to the two GitHub hosts. Non-empty
+    /// and visible ASCII only (see [`GithubSource::with_token`]).
     token: Option<String>,
 }
 
@@ -210,15 +238,24 @@ impl GithubSource {
     ///
     /// The token is sent as `authorization: Bearer <token>` with the requests
     /// to `api.github.com` and `raw.githubusercontent.com`, the only two hosts
-    /// this source addresses. It raises the REST API's rate limit from 60 to
-    /// 5000 requests per hour, and gives access to the private repositories
-    /// the token can read. It is never put in a URL or an error message.
+    /// this source addresses. It raises the REST API's rate limit from 60
+    /// requests per hour (to 5000 for a personal access token; a GitHub
+    /// Actions `GITHUB_TOKEN` gets 1000 per repository), and gives access to
+    /// the private repositories the token can read. It is never put in a URL or
+    /// an error message.
     ///
-    /// A blank token is ignored, so an unset environment variable passed on as
-    /// `""` means "unauthenticated" rather than a token the API rejects.
+    /// The token is trimmed, so a value read from a file with its trailing
+    /// newline works. It is then ignored (the source stays unauthenticated)
+    /// when it is empty, so an unset environment variable passed on as `""`
+    /// is not a token the API rejects, and when it has any character other
+    /// than visible ASCII (`!` to `~`): no GitHub token has one, and an HTTP
+    /// client may reject such a header value with an error that quotes the
+    /// whole header, which would put the token in the failure message.
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         let token = token.into();
-        self.token = (!token.trim().is_empty()).then_some(token);
+        let token = token.trim();
+        let usable = !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic());
+        self.token = usable.then(|| token.into());
         self
     }
 
@@ -247,9 +284,17 @@ impl GithubSource {
     /// Resolve one (already normalized) key.
     async fn resolve_one(&self, key: String, ctx: &RetrieveCtx<'_>) -> Resolution {
         let Some(target) = RepoRef::parse(&key) else {
+            let hint = match key.split_once('#') {
+                Some((_, git_ref)) if is_ref_alias(git_ref) => {
+                    " (not `HEAD`, `@`, or a ref under `refs/`, `heads/`, or `tags/`: \
+                     write `owner/repo` for the default branch, or name the branch \
+                     or tag itself)"
+                }
+                _ => "",
+            };
             let msg = format!(
                 "`{}` is not a GitHub repository reference: expected `owner/repo` or \
-                 `owner/repo#ref`, where `ref` is a branch, a tag, or a commit SHA",
+                 `owner/repo#ref`, where `ref` is a branch, a tag, or a commit SHA{hint}",
                 cite_id(ctx.prefix, &key)
             );
             return Resolution::missing(key, Error::Source(msg));
@@ -269,8 +314,38 @@ impl GithubSource {
     /// The citation of `target`: its `CITATION.cff`, else the fallback item if
     /// the API confirms that the repository (and the ref) exists.
     async fn lookup(&self, target: RepoRef<'_>, ctx: &RetrieveCtx<'_>) -> Result<CslValue, Miss> {
+        let at = target.git_ref.unwrap_or("HEAD");
+        if let Some(item) = self.raw_cff(target, at, ctx).await? {
+            return Ok(item);
+        }
+        let (name, found) = self.probe(target, ctx).await?;
+        // raw.githubusercontent.com does not resolve every abbreviated SHA, so
+        // its 404 may have been about the ref rather than the file: ask once
+        // more at the full SHA the API resolved the ref to (module docs,
+        // "Retrieval", step 2).
+        let full_sha = match (&found, target.git_ref) {
+            (Found::Commit { sha }, Some(git_ref)) if git_ref.len() < sha.len() => Some(sha),
+            _ => None,
+        };
+        if let Some(sha) = full_sha {
+            if let Some(item) = self.raw_cff(target, sha, ctx).await? {
+                return Ok(item);
+            }
+        }
+        Ok(fallback_item(target, &name, &found))
+    }
+
+    /// `GET` the `CITATION.cff` of `target` at `at` (its ref, `HEAD`, or a full
+    /// SHA) from raw.githubusercontent.com: the converted item for a 2xx,
+    /// `None` for a 404, and [`Miss::Failed`] for anything else.
+    async fn raw_cff(
+        &self,
+        target: RepoRef<'_>,
+        at: &str,
+        ctx: &RetrieveCtx<'_>,
+    ) -> Result<Option<CslValue>, Miss> {
         let mut path = format!("{}/{}/", target.owner, target.repo);
-        encode_path_into(&mut path, target.git_ref.unwrap_or("HEAD"));
+        encode_path_into(&mut path, at);
         path.push_str("/CITATION.cff");
         let resp = ctx
             .fetcher
@@ -278,7 +353,7 @@ impl GithubSource {
             .await
             .map_err(|e| Miss::Failed(Error::Fetch(e)))?;
         if resp.is_success() {
-            return self.convert(target, &resp.body).map_err(Miss::Failed);
+            return self.convert(target, &resp.body).map(Some).map_err(Miss::Failed);
         }
         if resp.status != 404 {
             return Err(Miss::Failed(Error::Source(format!(
@@ -286,8 +361,7 @@ impl GithubSource {
                 resp.status
             ))));
         }
-        let (name, found) = self.probe(target, ctx).await?;
-        Ok(fallback_item(target, &name, &found))
+        Ok(None)
     }
 
     /// Decode and convert the `CITATION.cff` of `target`.
@@ -402,8 +476,8 @@ impl GithubSource {
         } else if rate_limited {
             format!(
                 "GitHub API rate limit exceeded (GET /repos/{path}): without a token it allows \
-                 60 requests per hour; a GitHub token raises the limit to 5000 \
-                 (`GithubSource::with_token`)"
+                 60 requests per hour; a GitHub token raises the limit (to 5000 for a \
+                 personal access token; `GithubSource::with_token`)"
             )
         } else {
             format!("GitHub API returned status {} for GET /repos/{path}", resp.status)
@@ -541,8 +615,8 @@ fn valid_repo(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// A ref that git could have, as far as building a URL is concerned; see the
-/// [module docs](self).
+/// A ref that git could have, as far as building a URL is concerned, spelled
+/// as the name of a branch or tag or as a SHA; see the [module docs](self).
 fn valid_ref(git_ref: &str) -> bool {
     let forbidden = |c: char| {
         c.is_whitespace()
@@ -556,6 +630,16 @@ fn valid_ref(git_ref: &str) -> bool {
         && git_ref
             .split('/')
             .all(|part| !part.is_empty() && !part.starts_with('.'))
+        && !is_ref_alias(git_ref)
+}
+
+/// `HEAD`, `@`, or a ref under `refs/`, `heads/`, or `tags/`: another spelling
+/// of the default branch, or of a branch or tag that has a name of its own.
+fn is_ref_alias(git_ref: &str) -> bool {
+    matches!(git_ref, "HEAD" | "@")
+        || ["refs/", "heads/", "tags/"]
+            .iter()
+            .any(|prefix| git_ref.starts_with(prefix))
 }
 
 /// Whether a ref looks like a (possibly abbreviated) commit SHA.
@@ -607,10 +691,17 @@ fn repo_missing(target: RepoRef<'_>) -> Error {
 }
 
 fn ref_missing(target: RepoRef<'_>, git_ref: &str) -> Error {
-    Error::Source(format!(
+    let mut msg = format!(
         "GitHub repository `{}/{}` has no branch, tag, or commit `{git_ref}`",
         target.owner, target.repo
-    ))
+    );
+    if is_hex_like(git_ref) && !is_full_sha(git_ref) {
+        msg.push_str(
+            " (an abbreviated commit SHA can be ambiguous in a large repository; \
+             a longer prefix may resolve)",
+        );
+    }
+    Error::Source(msg)
 }
 
 /// The page of `repo` (`owner/repo`), or of its tree at `git_ref`.

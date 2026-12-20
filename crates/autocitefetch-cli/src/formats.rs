@@ -1,27 +1,32 @@
-//! JSON/YAML parsing for the two config-ish files this binary reads: `--bib`
-//! bibliographies and the `--arxiv-doi-overrides` map.
+//! JSON/YAML parsing for what this binary reads in those formats: `--bib`
+//! bibliographies, the `--arxiv-doi-overrides` map, and the `CITATION.cff`
+//! files of the `github` source.
 //!
 //! This is where the workspace's *host-parses-config* principle lands. The
 //! `no_std` core depends on no format crate but `serde_json`, and both hooks it
 //! offers for anything else are used here:
 //!
-//! * [`BibliographyFileSource::with_parser`] takes a bytes → [`CslValue`]
-//!   function, so YAML support costs the core nothing — a bib file is still
-//!   fetched through the one [`Fetcher`] choke point (including as an
-//!   `http(s):` URL), only the parse step changes.
+//! * A source that reads another format takes a bytes → [`CslValue`] function,
+//!   a [`FormatParser`], so YAML support costs the core nothing.
+//!   [`BibliographyFileSource::with_parser`] takes the one `--bib-format`
+//!   selects: a bib file is still fetched through the one [`Fetcher`] choke
+//!   point (including as an `http(s):` URL), only the parse step changes.
+//!   [`GithubSource::new`] takes the YAML parser, since a `CITATION.cff` is
+//!   YAML.
 //! * arXiv DOI overrides are handed over as *data*
 //!   ([`ArxivSource::with_override_dois`]) rather than as a file path, so the
 //!   override file may be YAML even though the core's built-in
 //!   `load_override_dois` convenience only knows JSON.
 //!
 //! [`BibliographyFileSource::with_parser`]: autocitefetch::source::BibliographyFileSource::with_parser
+//! [`GithubSource::new`]: autocitefetch::source::GithubSource::new
 //! [`ArxivSource::with_override_dois`]: autocitefetch::source::ArxivSource::with_override_dois
 //! [`Fetcher`]: autocitefetch::Fetcher
 
 use std::path::Path;
 
 use autocitefetch::CslValue;
-use autocitefetch::source::BibParser;
+use autocitefetch::source::FormatParser;
 
 use crate::cli::Format;
 
@@ -54,8 +59,8 @@ fn parse_auto(bytes: &[u8]) -> Result<CslValue, String> {
     }
 }
 
-/// The [`BibParser`] function pointer implementing `format`.
-pub fn parser_for(format: Format) -> BibParser {
+/// The [`FormatParser`] function pointer implementing `format`.
+pub fn parser_for(format: Format) -> FormatParser {
     match format {
         Format::Auto => parse_auto,
         Format::Json => parse_json,

@@ -632,21 +632,32 @@ fn fallback_without_a_canonical_name_uses_the_key() {
     assert_eq!(item["URL"], "https://github.com/example-org/widget");
 }
 
-/// Resolve `example-org/widget#<git_ref>`, which has no CITATION.cff, with the
-/// API routes `api_routes` (path under `/repos/`, status, body); answer the
-/// item and the URLs requested.
-fn fallback_at_ref(git_ref: &str, api_routes: &[(&str, u16, &str)]) -> (CslValue, Vec<String>) {
+/// Resolve `example-org/widget#<git_ref>`, whose CITATION.cff the raw host
+/// does not serve at the ref (404 at `…/widget/<url_ref>/CITATION.cff`, where
+/// `url_ref` is the ref as the URL spells it), with the further routes
+/// `routes` (URL, status, body); answer the manager and the URLs requested.
+fn resolve_without_cff(git_ref: &str, url_ref: &str, routes: &[(String, u16, &str)]) -> (Mgr, Vec<String>) {
     let key = format!("example-org/widget#{git_ref}");
-    let mut fetcher = MockFetcher::new().route(&raw(&format!("example-org/widget/{git_ref}")), 404, "");
-    for (path, status, body) in api_routes {
-        fetcher = fetcher.route(&api(path), *status, body);
+    let mut fetcher = MockFetcher::new().route(&raw(&format!("example-org/widget/{url_ref}")), 404, "");
+    for (url, status, body) in routes {
+        fetcher = fetcher.route(url, *status, body);
     }
     let calls = fetcher.calls();
     let mgr = manager(fetcher);
     let report = block_on(mgr.retrieve(&cites(&[&key]))).unwrap();
     assert!(report.is_complete(), "failures: {:?}", report.failures);
     let urls = calls.borrow().iter().map(|c| c.url.clone()).collect();
-    (mgr.get("github", &key).unwrap(), urls)
+    (mgr, urls)
+}
+
+/// Resolve `example-org/widget#<git_ref>`, which has no CITATION.cff, with the
+/// API routes `api_routes` (path under `/repos/`, status, body); answer the
+/// item and the URLs requested.
+fn fallback_at_ref(git_ref: &str, api_routes: &[(&str, u16, &str)]) -> (CslValue, Vec<String>) {
+    let routes: Vec<(String, u16, &str)> =
+        api_routes.iter().map(|(path, status, body)| (api(path), *status, *body)).collect();
+    let (mgr, urls) = resolve_without_cff(git_ref, git_ref, &routes);
+    (mgr.get("github", &format!("example-org/widget#{git_ref}")).unwrap(), urls)
 }
 
 const BRANCH_BODY: &str =
@@ -700,13 +711,20 @@ fn fallback_labels_a_tag() {
 }
 
 /// A hex-like ref is looked up as a commit first; the title shows the first
-/// seven digits of the full SHA, and the URL the full SHA.
+/// seven digits of the full SHA, and the URL the full SHA. An abbreviated ref
+/// costs one more raw request, at the full SHA, before the fallback.
 #[test]
 fn fallback_labels_a_commit() {
-    let (item, urls) =
-        fallback_at_ref("abcdef1", &[("example-org/widget/commits/abcdef1", 200, &commit_body(SHA))]);
+    let (mgr, urls) = resolve_without_cff(
+        "abcdef1",
+        "abcdef1",
+        &[
+            (api("example-org/widget/commits/abcdef1"), 200, &commit_body(SHA)),
+            (raw(&format!("example-org/widget/{SHA}")), 404, ""),
+        ],
+    );
     assert_eq!(
-        item,
+        mgr.get("github", "example-org/widget#abcdef1").unwrap(),
         json!({
             "id": "github:example-org/widget#abcdef1",
             "type": "software",
@@ -716,13 +734,139 @@ fn fallback_labels_a_commit() {
             "github_ref": "abcdef1"
         })
     );
-    assert_eq!(urls, vec![raw("example-org/widget/abcdef1"), api("example-org/widget/commits/abcdef1")]);
+    assert_eq!(
+        urls,
+        vec![
+            raw("example-org/widget/abcdef1"),
+            api("example-org/widget/commits/abcdef1"),
+            raw(&format!("example-org/widget/{SHA}")),
+        ]
+    );
 
     // The ref is matched case-insensitively against the SHA, and kept verbatim.
-    let (item, _) =
-        fallback_at_ref("ABCDEF12", &[("example-org/widget/commits/ABCDEF12", 200, &commit_body(SHA))]);
+    let (mgr, _) = resolve_without_cff(
+        "ABCDEF12",
+        "ABCDEF12",
+        &[
+            (api("example-org/widget/commits/ABCDEF12"), 200, &commit_body(SHA)),
+            (raw(&format!("example-org/widget/{SHA}")), 404, ""),
+        ],
+    );
+    let item = mgr.get("github", "example-org/widget#ABCDEF12").unwrap();
     assert_eq!(item["title"], "GitHub repository Example-Org/Widget (commit abcdef1)");
     assert_eq!(item["github_ref"], "ABCDEF12");
+}
+
+/// raw.githubusercontent.com does not resolve every abbreviated SHA of an
+/// existing commit: when the API resolves the ref to a commit, the file is
+/// requested once more at the full SHA, and a CITATION.cff found there is the
+/// citation, not the fallback.
+#[test]
+fn an_abbreviated_sha_is_retried_at_the_full_sha() {
+    let cff = r#"{"cff-version": "1.2.0", "title": "Widget"}"#;
+    let (mgr, urls) = resolve_without_cff(
+        "abcdef1",
+        "abcdef1",
+        &[
+            (api("example-org/widget/commits/abcdef1"), 200, &commit_body(SHA)),
+            (raw(&format!("example-org/widget/{SHA}")), 200, cff),
+        ],
+    );
+    assert_eq!(
+        urls,
+        vec![
+            raw("example-org/widget/abcdef1"),
+            api("example-org/widget/commits/abcdef1"),
+            raw(&format!("example-org/widget/{SHA}")),
+        ]
+    );
+    assert_eq!(
+        mgr.get("github", "example-org/widget#abcdef1").unwrap(),
+        json!({
+            "id": "github:example-org/widget#abcdef1",
+            "type": "software",
+            "title": "Widget",
+            "URL": "https://github.com/example-org/widget/tree/abcdef1",
+            "github_repository": "example-org/widget",
+            "github_ref": "abcdef1"
+        })
+    );
+
+    // A server error on the second raw request is a failure, as on the first.
+    let fetcher = MockFetcher::new()
+        .route(&raw("example-org/widget/abcdef1"), 404, "")
+        .route(&api("example-org/widget/commits/abcdef1"), 200, &commit_body(SHA))
+        .route(&raw(&format!("example-org/widget/{SHA}")), 502, "");
+    let mgr = manager(fetcher);
+    let msg = only_failure(&mgr, "example-org/widget#abcdef1");
+    assert!(msg.contains("status 502"), "{msg}");
+}
+
+/// A full 40-digit SHA without a CITATION.cff: no second raw request (the ref
+/// is already the full SHA), the commit label and URL, and the 360-day
+/// lifetime of an entry at a commit.
+#[test]
+fn fallback_at_a_full_sha() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let commits = api(&format!("example-org/widget/commits/{sha}"));
+    let (mgr, urls) = resolve_without_cff(sha, sha, &[(commits.clone(), 200, &commit_body(sha))]);
+    assert_eq!(urls, vec![raw(&format!("example-org/widget/{sha}")), commits]);
+
+    let key = format!("example-org/widget#{sha}");
+    let item = mgr.get("github", &key).unwrap();
+    assert_eq!(item["title"], "GitHub repository Example-Org/Widget (commit 0123456)");
+    assert_eq!(item["URL"], format!("https://github.com/Example-Org/Widget/commit/{sha}"));
+    assert_eq!(item["github_ref"], sha);
+    // TTL jitter is ±15%.
+    let expiry = stored_expiry(mgr.store(), &format!("github:{key}"));
+    let days = (expiry.expires.as_millis() - NOW) / DAY_MS;
+    assert!((306..=414).contains(&days), "{days}");
+}
+
+/// A ref with characters outside the unreserved set is percent-encoded per
+/// path segment (`/` kept) in the API paths and in the fallback item's URL,
+/// and kept verbatim in its title and `github_ref`.
+#[test]
+fn fallback_encodes_the_ref_in_api_paths_and_urls() {
+    // A tag, found through `commits/` after `branches/` answers 404.
+    let (mgr, urls) = resolve_without_cff(
+        "feature/a+b#c",
+        "feature/a%2Bb%23c",
+        &[
+            (api("example-org/widget/branches/feature/a%2Bb%23c"), 404, "{}"),
+            (api("example-org/widget/commits/feature/a%2Bb%23c"), 200, &commit_body(SHA)),
+        ],
+    );
+    assert_eq!(
+        urls,
+        vec![
+            raw("example-org/widget/feature/a%2Bb%23c"),
+            api("example-org/widget/branches/feature/a%2Bb%23c"),
+            api("example-org/widget/commits/feature/a%2Bb%23c"),
+        ]
+    );
+    let item = mgr.get("github", "example-org/widget#feature/a+b#c").unwrap();
+    assert_eq!(item["title"], "GitHub repository Example-Org/Widget (tag feature/a+b#c)");
+    assert_eq!(item["URL"], "https://github.com/Example-Org/Widget/tree/feature/a%2Bb%23c");
+    assert_eq!(item["github_ref"], "feature/a+b#c");
+
+    // A branch whose name is not ASCII: UTF-8 bytes, encoded.
+    let (mgr, urls) = resolve_without_cff(
+        "docs/été",
+        "docs/%C3%A9t%C3%A9",
+        &[(api("example-org/widget/branches/docs/%C3%A9t%C3%A9"), 200, BRANCH_BODY)],
+    );
+    assert_eq!(
+        urls,
+        vec![
+            raw("example-org/widget/docs/%C3%A9t%C3%A9"),
+            api("example-org/widget/branches/docs/%C3%A9t%C3%A9"),
+        ]
+    );
+    let item = mgr.get("github", "example-org/widget#docs/été").unwrap();
+    assert_eq!(item["title"], "GitHub repository Example-Org/Widget (branch docs/été)");
+    assert_eq!(item["URL"], "https://github.com/Example-Org/Widget/tree/docs/%C3%A9t%C3%A9");
+    assert_eq!(item["github_ref"], "docs/été");
 }
 
 /// A hex-like ref whose commit SHA does not start with it is a branch or a tag
@@ -780,26 +924,37 @@ fn missing_repository_is_missing_and_drops_the_cached_copy() {
 }
 
 /// A ref the repository does not have (422 from `commits/{ref}`) is missing.
+/// For an abbreviated SHA, the message says that it may be ambiguous.
 #[test]
 fn missing_ref_is_missing() {
+    let full = "0123456789abcdef0123456789abcdef01234567";
     let fetcher = MockFetcher::new()
         .route(&raw("example-org/widget/nope"), 404, "")
         .route(&api("example-org/widget/branches/nope"), 404, "{}")
         .route(&api("example-org/widget/commits/nope"), 422, r#"{"message": "No commit found for SHA: nope"}"#)
         .route(&raw("example-org/widget/abcdef1"), 404, "")
-        .route(&api("example-org/widget/commits/abcdef1"), 422, "{}");
+        .route(&api("example-org/widget/commits/abcdef1"), 422, "{}")
+        .route(&raw(&format!("example-org/widget/{full}")), 404, "")
+        .route(&api(&format!("example-org/widget/commits/{full}")), 422, "{}");
     let mgr = manager(fetcher);
     seed_expired(mgr.store(), "github:example-org/widget#nope", json!({"title": "Stale"}));
 
-    let keys = ["example-org/widget#nope", "example-org/widget#abcdef1"];
+    let full_key = format!("example-org/widget#{full}");
+    let keys = ["example-org/widget#nope", "example-org/widget#abcdef1", &full_key];
     let report = block_on(mgr.retrieve(&cites(&keys))).unwrap();
-    assert_eq!(report.failures.len(), 2, "failures: {:?}", report.failures);
+    assert_eq!(report.failures.len(), 3, "failures: {:?}", report.failures);
     let mut messages: Vec<&str> = report.failures.iter().map(|f| f.message.as_str()).collect();
     messages.sort();
+    let full_message = format!(
+        "source error: GitHub repository `example-org/widget` has no branch, tag, or commit `{full}`"
+    );
     assert_eq!(
         messages,
         vec![
-            "source error: GitHub repository `example-org/widget` has no branch, tag, or commit `abcdef1`",
+            full_message.as_str(),
+            "source error: GitHub repository `example-org/widget` has no branch, tag, or commit \
+             `abcdef1` (an abbreviated commit SHA can be ambiguous in a large repository; a \
+             longer prefix may resolve)",
             "source error: GitHub repository `example-org/widget` has no branch, tag, or commit `nope`",
         ]
     );
@@ -888,8 +1043,29 @@ fn token_is_sent_to_the_github_hosts_only() {
         assert!(!call.url.contains("s3cret"));
     }
 
-    // Without a token (or with a blank one), no request carries the header.
-    for source in [GithubSource::new(PARSER), GithubSource::new(PARSER).with_token("  ")] {
+    // The token is trimmed (a value read from a file keeps its newline).
+    let fetcher = routes();
+    let calls = fetcher.calls();
+    let mgr = manager_with(fetcher, GithubSource::new(PARSER).with_token(" s3cret-token\n"));
+    block_on(mgr.retrieve(&cites(&["example-org/widget#v1.0"]))).unwrap();
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 3);
+    for call in calls.iter() {
+        assert_eq!(call.headers["authorization"], "Bearer s3cret-token", "{}", call.url);
+    }
+
+    // Without a token, with a blank one, or with one that has a character no
+    // GitHub token has (which an HTTP client might quote in an error), no
+    // request carries the header.
+    let sources = [
+        GithubSource::new(PARSER),
+        GithubSource::new(PARSER).with_token("  "),
+        GithubSource::new(PARSER).with_token("s3cret token"),
+        GithubSource::new(PARSER).with_token("s3cret\ntoken"),
+        GithubSource::new(PARSER).with_token("s3crét-token"),
+        GithubSource::new(PARSER).with_token("s3cret-token\0"),
+    ];
+    for source in sources {
         let fetcher = routes();
         let calls = fetcher.calls();
         let mgr = manager_with(fetcher, source);
@@ -947,6 +1123,12 @@ fn malformed_keys_are_missing_without_a_request() {
         "owner/repo#feature/.x",
         "owner/repo#tab\there",
         "o123456789012345678901234567890123456789/repo",
+        // Other spellings of the default branch or of a named branch or tag.
+        "owner/repo#HEAD",
+        "owner/repo#@",
+        "owner/repo#refs/heads/main",
+        "owner/repo#heads/main",
+        "owner/repo#tags/v1.0",
     ];
     let fetcher = MockFetcher::new();
     let calls = fetcher.calls();
@@ -961,6 +1143,8 @@ fn malformed_keys_are_missing_without_a_request() {
             f.message
         );
         assert!(f.message.contains(&format!("`github:{}`", f.key)), "{}", f.message);
+        let alias = ["#HEAD", "#@", "#refs/", "#heads/", "#tags/"].iter().any(|a| f.key.contains(a));
+        assert_eq!(f.message.contains("name the branch or tag itself"), alias, "{}", f.message);
     }
     assert!(calls.borrow().is_empty(), "no request: {:?}", calls.borrow());
 }
