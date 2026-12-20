@@ -157,7 +157,9 @@ pub enum Resolved<'a> {
 #[non_exhaustive]
 pub enum Wait<'a> {
     /// Politeness pacing between a source's chunks
-    /// ([`Source::min_interval`](crate::source::Source::min_interval)).
+    /// ([`Source::min_interval`](crate::source::Source::min_interval)), or
+    /// between the requests of one chunk, for a source that makes several (the
+    /// Hexagon source's JSON fallbacks).
     RateLimit { prefix: &'a str },
     /// Backoff before re-issuing a failed request. `attempt` is the 0-based
     /// index of the attempt that just failed, so the retry about to happen is

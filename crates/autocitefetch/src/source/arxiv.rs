@@ -10,8 +10,14 @@
 //! returned Atom feed with a small `no_std` pull tokenizer (the [`xmlparser`]
 //! crate), and maps each entry to CSL-JSON built by hand.
 //!
+//! The request, the feed reader (entity decoding, CDATA, namespace-agnostic
+//! matching), version handling, and the read-side DOI logic are shared with the
+//! [`hexagon`](super::hexagon) source, whose API mirrors arXiv's: they live in
+//! the crate-private `source/atom.rs`, whose module docs describe them. This
+//! module documents what is specific to arXiv.
+//!
 //! Behaviour (broadly that of the JS/Python references, with fixes — the
-//! entity handling below is *not* shared with them):
+//! entity handling is *not* shared with them):
 //! * `GET …/api/query?id_list=<comma-joined, percent-encoded ids>&max_results=<n>`
 //!   for a chunk of ≤100 ids. Keys arrive **already trimmed** of surrounding
 //!   whitespace: this source's [`Source::normalize_key`] is applied by the
@@ -26,35 +32,26 @@
 //!   whose case is part of the identifier (`math.AG/0601001`, `cs.LG/0601001`,
 //!   `astro-ph.CO/…`). Lowercasing would (a) send `math.ag/0601001` to an API
 //!   whose acceptance of that spelling is unverified, and (b) break entry
-//!   matching regardless, because `atom::parse_arxiv_id` lowercases only to
-//!   *locate* the `…/abs/` prefix and returns the id sliced out of the original
-//!   feed text — so the feed's `math.AG/0601001` would no longer equal the
-//!   request. The `arxivid` written into the CSL (and into a chain's
-//!   `set_properties`) is that same case-preserved id, so the citation keeps the
-//!   id as arXiv spells it. The `vN` suffix *is* matched case-insensitively
+//!   matching regardless, because the shared feed reader (`atom::parse_abs_id`)
+//!   lowercases only to *locate* the `…/abs/` prefix and returns the id sliced
+//!   out of the original feed text — so the feed's `math.AG/0601001` would no
+//!   longer equal the request. The `arxivid` written into the CSL (and into a
+//!   chain's `set_properties`) is that same case-preserved id, so the citation
+//!   keeps the id as arXiv spells it. The `vN` suffix *is* matched case-insensitively
 //!   (see `split_version`), but is deliberately not folded in the key either:
 //!   `1211.1037V2` therefore resolves correctly while occupying its own cache
 //!   id, which is a far smaller cost than mangling a subject class.
 //! * Parse each `<entry>` for `<id>`, `<title>`, `<author><name>`,
 //!   `<published>`, `<updated>`, and `<arxiv:doi>`. An entry whose `<id>` is not
-//!   an `…/abs/<arxivid>` URL is an arXiv *error entry* and is skipped, so the
-//!   corresponding requested key resolves to [`Outcome::Failed`]. Only the
-//!   *per-entry* `<updated>` is read; the feed-level `<updated>` is ignored.
+//!   an `http(s)://arxiv.org/abs/<arxivid>` URL is an arXiv *error entry* and is
+//!   skipped, so the corresponding requested key resolves to
+//!   [`Outcome::Missing`]. Only the *per-entry* `<updated>` is read; the
+//!   feed-level `<updated>` is ignored. Entity references in titles and names
+//!   are decoded, CDATA sections are kept raw (see `source/atom.rs`).
 //! * The CSL `issued` date is the entry's **`<updated>`** (the last-revision
 //!   date, matching feedparser's `.date` and the JS reference), falling back to
 //!   `<published>` (the original submission) only when `<updated>` is absent —
 //!   so for a versioned request `issued` is that version's date, not v1's.
-//! * **Entity references are decoded.** `xmlparser` is a pure tokenizer: it
-//!   hands back the raw source span, so `&amp;`/`&lt;`/`&#38;` would otherwise
-//!   survive verbatim into titles and author names (arXiv titles routinely
-//!   contain `&` and LaTeX `<`, and in a name an undecoded `&amp;` even shifts
-//!   the family/given split). Text nodes are therefore decoded — the five
-//!   predefined named references plus numeric/hex character references —
-//!   *before* whitespace collapsing, so `&#160;` behaves like the space it is.
-//!   **CDATA sections are left raw**, which is what "character data" means:
-//!   they arrive as a distinct `Token::Cdata` and are appended unchanged.
-//!   Anything unrecognized (`&foo;`, `&#;`, a bare `&`) is preserved verbatim
-//!   rather than dropped.
 //! * A **blank DOI is no DOI**: an empty or whitespace-only `<arxiv:doi>` (or
 //!   an override value of `""`) is treated as absent, so it can never chain to
 //!   the empty key `doi:` and throw away good arXiv metadata.
@@ -77,8 +74,8 @@
 //! [`interpret`](Source::interpret):
 //!
 //! 1. the effective DOI is computed from the overrides and the item's `DOI`
-//!    (see `effective_doi`), and written back: `DOI` is set to it, or removed
-//!    when there is none;
+//!    (see `effective_doi` in `source/atom.rs`), and written back: `DOI` is
+//!    set to it, or removed when there is none;
 //! 2. a *versionless* key whose item then has a DOI chains, when a chain
 //!    prefix is configured, to that prefix with the DOI verbatim as the key and
 //!    `set_properties = { arxivid }` ([`Interpreted::Chained`]);
@@ -112,7 +109,7 @@
 //!
 //! [`DoiSource`]: crate::source::DoiSource
 //! [`Outcome::Concrete`]: crate::source::Outcome::Concrete
-//! [`Outcome::Failed`]: crate::source::Outcome::Failed
+//! [`Outcome::Missing`]: crate::source::Outcome::Missing
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -125,8 +122,16 @@ use crate::batching::{Fill, RefreshBatching, TopUp};
 use crate::csl::CslValue;
 use crate::error::Error;
 use crate::fetch::{Fetcher, Request};
+use crate::source::atom::{self, AtomApi};
 use crate::source::{Interpreted, Resolution, RetrieveCtx, Source};
 use crate::BoxFuture;
+
+/// The arXiv query endpoint, for the shared Atom code.
+const API: AtomApi = AtomApi {
+    base_url: "https://export.arxiv.org/api/query",
+    abs_host: "arxiv.org",
+    label: "arXiv",
+};
 
 /// The prefix DOI lookups are delegated to unless the host says otherwise —
 /// the name [`DoiSource`](crate::source::DoiSource) is conventionally registered
@@ -303,44 +308,14 @@ impl Source for ArxivSource {
 
     /// Apply the DOI overrides and the chain target to a cached item; see the
     /// [module docs](self) ("Fetch step and read step").
-    fn interpret(&self, key: &str, mut item: CslValue) -> Interpreted {
-        let (base, version) = split_version(key);
-        let doi = effective_doi(
-            &self.override_dois,
-            base,
-            item.get("DOI").and_then(CslValue::as_str),
+    fn interpret(&self, key: &str, item: CslValue) -> Interpreted {
+        atom::interpret_doi(
+            key,
+            item,
+            Some(&self.override_dois),
+            self.doi_prefix.as_deref(),
+            "arxivid",
         )
-        .map(str::to_string);
-        if let Some(obj) = item.as_object_mut() {
-            match &doi {
-                Some(doi) => {
-                    obj.insert("DOI".into(), CslValue::String(doi.clone()));
-                }
-                None => {
-                    obj.remove("DOI");
-                }
-            }
-        }
-        // Chain only a versionless key: an explicit `vN` must stay concrete,
-        // since a DOI would drop the version distinction.
-        if let (None, Some(prefix), Some(doi)) = (version, self.doi_prefix.as_deref(), doi) {
-            let mut sp = serde_json::Map::new();
-            sp.insert("arxivid".into(), CslValue::String(base.to_string()));
-            return Interpreted::Chained {
-                // The host's name for the DOI source, not an assumption — see
-                // `ArxivSource::chain_dois_to`.
-                prefix: prefix.to_string(),
-                // Emitted verbatim: the manager runs the *target* source's
-                // `Source::normalize_key` over this key, and whatever source
-                // sits at `prefix` keeps the default (trim + lowercase) policy —
-                // so two arXiv entries whose DOIs differ only in case still
-                // dedup to one `doi:` cache id without this source doing
-                // anything. (The CSL `DOI` *field* stays verbatim.)
-                key: doi,
-                set_properties: CslValue::Object(sp),
-            };
-        }
-        Interpreted::Concrete(item)
     }
 }
 
@@ -348,38 +323,13 @@ impl Source for ArxivSource {
 /// metadata of its entry and the feed's DOI. No override, no chaining: those
 /// apply on read ([`ArxivSource::interpret`](Source::interpret)).
 async fn retrieve_impl<'a>(keys: Vec<String>, ctx: &'a RetrieveCtx<'a>) -> Vec<Resolution> {
-    // Build the id_list query. Ids contain `/` and `.`, so each is
-    // percent-encoded; they are joined with a literal comma. The manager has
-    // already trimmed surrounding whitespace from every key (this source's
-    // `Source::normalize_key`), so none is done here — a key like
-    // `"1211.1037 "`, which would encode to `1211.1037%20` and make arXiv 400
-    // the whole chunk, can no longer reach this point.
-    let mut url = String::from("https://export.arxiv.org/api/query?id_list=");
-    for (i, k) in keys.iter().enumerate() {
-        if i > 0 {
-            url.push(',');
-        }
-        encode_query_into(&mut url, k);
-    }
-    url.push_str("&max_results=");
-    url.push_str(&keys.len().to_string());
-
-    let resp = match ctx.fetcher.fetch(Request::get(url)).await {
-        Ok(r) if r.is_success() => r,
-        Ok(r) => {
-            return fail_all(keys, alloc::format!("arXiv API returned status {}", r.status));
-        }
-        Err(e) => return fail_all(keys, alloc::format!("arXiv fetch failed: {e}")),
-    };
-
-    let text = match resp.text() {
-        Ok(t) => t,
-        Err(_) => return fail_all(keys, "arXiv response is not UTF-8".to_string()),
-    };
-
-    let entries = match atom::parse_feed(text) {
+    // The manager has already trimmed surrounding whitespace from every key
+    // (this source's `Source::normalize_key`), so none is done here — a key
+    // like `"1211.1037 "`, which would encode to `1211.1037%20` and make arXiv
+    // 400 the whole chunk, can no longer reach this point.
+    let entries = match atom::query(ctx.fetcher, &API, &keys).await {
         Ok(e) => e,
-        Err(msg) => return fail_all(keys, msg),
+        Err(msg) => return atom::fail_all(keys, msg),
     };
 
     keys.into_iter()
@@ -430,12 +380,6 @@ async fn load_override_file(
     Ok(map)
 }
 
-/// Every key in the chunk failed identically (whole-request failure).
-fn fail_all(keys: Vec<String>, msg: String) -> Vec<Resolution> {
-    keys.into_iter()
-        .map(|k| Resolution::failed(k, Error::Source(msg.clone())))
-        .collect()
-}
 
 /// Resolve one requested key against the parsed feed entries.
 ///
@@ -448,15 +392,15 @@ fn fail_all(keys: Vec<String>, msg: String) -> Vec<Resolution> {
 /// A found key is always concrete, with the feed's DOI: overrides and chaining
 /// are applied on read (`ArxivSource::interpret`).
 fn resolve_key(key: String, entries: &[atom::Entry]) -> Resolution {
-    let (base, req_version) = split_version(&key);
+    let (base, req_version) = atom::split_version(&key);
 
     let found = match req_version {
         // Explicit version requested: that exact version.
         Some(v) => entries
             .iter()
-            .find(|e| e.arxivid == base && e.version == Some(v)),
+            .find(|e| e.id == base && e.version == Some(v)),
         // Versionless: the BEST entry among all returned for this base id.
-        None => select_best(entries, base),
+        None => atom::select_best(entries, base),
     };
     match found {
         Some(e) => {
@@ -475,51 +419,6 @@ fn resolve_key(key: String, entries: &[atom::Entry]) -> Resolution {
     }
 }
 
-/// The effective DOI for a base arxivid: `Some(doi)` in the override map injects
-/// it, `None` in the map suppresses it, and an absent key falls back to the
-/// feed's DOI.
-///
-/// This is the single choke point where a **blank DOI is normalized away**. All
-/// three inputs can carry one — a blank `DOI` in a cached item, an override of
-/// `Some(String::new())`, or `{"<id>": ""}` in an override file —
-/// and a `Some("")` here would chain to the empty key, i.e. fetch
-/// `https://doi.org/`, fail, and report a failure under an empty `doi` key while
-/// discarding perfectly good arXiv metadata. Blank in ⇒ `None` out, so a blank
-/// *override* reads like the suppressing `null` rather than like "no override".
-fn effective_doi<'a>(
-    overrides: &'a HashMap<String, Option<String>>,
-    base: &str,
-    feed_doi: Option<&'a str>,
-) -> Option<&'a str> {
-    let doi = match overrides.get(base) {
-        Some(Some(doi)) => Some(doi.as_str()),
-        Some(None) => None,
-        None => feed_doi,
-    };
-    doi.map(str::trim).filter(|d| !d.is_empty())
-}
-
-/// Choose the best entry for `base` among all returned entries: an entry that is
-/// itself versionless (`version == None`) wins outright; otherwise the entry
-/// with the highest version number. Mirrors the JS/Python `source_finalize_run`
-/// reduction (which is more careful than the old first-match `.find(...)`).
-fn select_best<'e>(entries: &'e [atom::Entry], base: &str) -> Option<&'e atom::Entry> {
-    let mut best: Option<&atom::Entry> = None;
-    for e in entries.iter().filter(|e| e.arxivid == base) {
-        best = Some(match best {
-            None => e,
-            // A versionless best is the answer to a versionless query — keep it.
-            Some(b) if b.version.is_none() => b,
-            // This entry is versionless — prefer it.
-            Some(_) if e.version.is_none() => e,
-            // Both versioned: take the higher (ties take the later-seen).
-            Some(b) if e.version >= b.version => e,
-            Some(b) => b,
-        });
-    }
-    best
-}
-
 /// Map a parsed arXiv entry to a CSL-JSON object (built by hand). `doi` is the
 /// feed's DOI (overrides apply on read); when `Some`, it is written **verbatim**
 /// under the canonical CSL-JSON `DOI` key (DOIs display in their registered
@@ -534,11 +433,9 @@ fn build_csl(e: &atom::Entry, doi: Option<&str>) -> CslValue {
         obj.insert("title".into(), CslValue::String(title.clone()));
     }
 
-    let mut authors = Vec::with_capacity(e.authors.len());
-    for name in &e.authors {
-        authors.push(build_author(name));
-    }
-    obj.insert("author".into(), CslValue::Array(authors));
+    // Persons, split naively (last token = family). arXiv's feed marks no
+    // author as an organization, so none becomes a `literal`.
+    obj.insert("author".into(), atom::build_authors(&e.authors));
 
     // CSL `issued` is the *last-revision* date: `<updated>` when present (this
     // matches feedparser's `.date` alias used by the JS reference), falling
@@ -546,7 +443,7 @@ fn build_csl(e: &atom::Entry, doi: Option<&str>) -> CslValue {
     // carries no `<updated>`. For an explicitly-versioned request the selected
     // entry *is* that version, so its `<updated>` is that version's date.
     let issued_src = e.updated.as_deref().or(e.published.as_deref());
-    if let Some(issued) = build_issued(issued_src) {
+    if let Some(issued) = atom::build_issued(issued_src) {
         obj.insert("issued".into(), issued);
     }
 
@@ -555,7 +452,7 @@ fn build_csl(e: &atom::Entry, doi: Option<&str>) -> CslValue {
         obj.insert("DOI".into(), CslValue::String(doi.to_string()));
     }
 
-    obj.insert("arxivid".into(), CslValue::String(e.arxivid.clone()));
+    obj.insert("arxivid".into(), CslValue::String(e.id.clone()));
     obj.insert(
         "arxiv_version_number".into(),
         match e.version {
@@ -565,418 +462,4 @@ fn build_csl(e: &atom::Entry, doi: Option<&str>) -> CslValue {
     );
 
     CslValue::Object(obj)
-}
-
-/// Naive author split: the last whitespace token is `family`, the rest (if
-/// any) is `given`. A single token yields `family` only.
-fn build_author(name: &str) -> CslValue {
-    let toks: Vec<&str> = name.split_whitespace().collect();
-    let mut obj = serde_json::Map::new();
-    if let Some((family, rest)) = toks.split_last() {
-        obj.insert("family".into(), CslValue::String((*family).to_string()));
-        if !rest.is_empty() {
-            obj.insert("given".into(), CslValue::String(rest.join(" ")));
-        }
-    }
-    CslValue::Object(obj)
-}
-
-/// Build a CSL `issued` object from an arXiv date string (`YYYY-MM-DD…`, from
-/// `<updated>` or `<published>`). Month and day are included only if present;
-/// `None` (no date, or an unparseable year) yields no `issued` field.
-fn build_issued(date_str: Option<&str>) -> Option<CslValue> {
-    let p = date_str?;
-    // Keep only the date portion (before any time separator).
-    let date = p.find(['T', 't', ' ']).map_or(p, |i| &p[..i]);
-    let mut it = date.split('-');
-
-    let year: i64 = it.next()?.trim().parse().ok()?;
-    let mut parts = Vec::with_capacity(3);
-    parts.push(CslValue::from(year));
-    if let Some(month) = it.next().and_then(|s| s.trim().parse::<i64>().ok()) {
-        parts.push(CslValue::from(month));
-        if let Some(day) = it.next().and_then(|s| s.trim().parse::<i64>().ok()) {
-            parts.push(CslValue::from(day));
-        }
-    }
-
-    let outer = CslValue::Array(alloc::vec![CslValue::Array(parts)]);
-
-    let mut obj = serde_json::Map::new();
-    obj.insert("date-parts".into(), outer);
-    Some(CslValue::Object(obj))
-}
-
-/// Split a trailing arXiv version suffix (`vN`) off an id, equivalent to the
-/// regex tail `(v(?P<versionnum>\d+))?$`, case-insensitively (`1211.1037V2` is
-/// the same request as `1211.1037v2`). Returns `(base, version)`.
-fn split_version(s: &str) -> (&str, Option<u32>) {
-    let bytes = s.as_bytes();
-    let mut i = bytes.len();
-    while i > 0 && bytes[i - 1].is_ascii_digit() {
-        i -= 1;
-    }
-    // Need at least one digit, a preceding `v`/`V`, and a non-empty base before
-    // it. `| 0x20` lowercases an ASCII letter; only `v` and `V` map to `v`.
-    if i < bytes.len() && i >= 2 && bytes[i - 1] | 0x20 == b'v' {
-        if let Ok(ver) = s[i..].parse::<u32>() {
-            return (&s[..i - 1], Some(ver));
-        }
-    }
-    (s, None)
-}
-
-/// Percent-encode a value for use as a URL query component. Keeps the
-/// unreserved set (`A-Za-z0-9-._~`) and encodes everything else — including
-/// `/`, which arXiv old-style ids use (e.g. `quant-ph/0406196`).
-fn encode_query_into(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-}
-
-/// A minimal Atom-feed reader for the arXiv API, built on the `no_std`
-/// [`xmlparser`] pull tokenizer.
-///
-/// It is namespace-agnostic: it matches on local element names, which is
-/// sufficient for the arXiv feed (`<arxiv:doi>` is the only namespaced element
-/// we read, and its local name `doi` is unambiguous). Only text inside an
-/// `<entry>` is captured, so feed-level `<id>`/`<title>` are ignored.
-///
-/// `xmlparser` is a *tokenizer*, not a parser: it hands back raw source spans
-/// and never resolves references. Escaping is therefore this module's job, and
-/// it hinges on one distinction the token stream already makes for us:
-/// `Token::Text` is escaped source (decode it — see [`push_decoded`]) while
-/// `Token::Cdata` is literal character data (append it untouched). Getting that
-/// backwards would either leave `&amp;` in every title or mangle a CDATA
-/// section, so the two arms in [`parse_feed`] must stay distinct.
-mod atom {
-    use alloc::string::{String, ToString};
-    use alloc::vec::Vec;
-
-    use xmlparser::{ElementEnd, Token, Tokenizer};
-
-    /// A parsed, valid arXiv entry (invalid/error entries are dropped).
-    pub struct Entry {
-        pub arxivid: String,
-        pub version: Option<u32>,
-        pub title: Option<String>,
-        pub authors: Vec<String>,
-        /// The entry's `<published>` — the original (v1) submission date.
-        pub published: Option<String>,
-        /// The entry's `<updated>` — the date of *this* revision. Preferred for
-        /// the CSL `issued` date (matching feedparser's `.date` / the JS
-        /// reference); `published` is only a fallback when it is absent.
-        pub updated: Option<String>,
-        pub doi: Option<String>,
-    }
-
-    /// Fields accumulated while an `<entry>` is open (id not yet validated).
-    #[derive(Default)]
-    struct Raw {
-        id: Option<String>,
-        title: Option<String>,
-        published: Option<String>,
-        updated: Option<String>,
-        doi: Option<String>,
-        authors: Vec<String>,
-    }
-
-    /// Which text-bearing leaf element we are currently capturing.
-    enum Cap {
-        Id,
-        Title,
-        Published,
-        Updated,
-        Doi,
-        AuthorName,
-    }
-
-    struct Parser {
-        entries: Vec<Entry>,
-        raw: Option<Raw>,
-        in_author: bool,
-        capture: Option<Cap>,
-        buf: String,
-    }
-
-    impl Parser {
-        fn begin(&mut self, c: Cap) {
-            self.capture = Some(c);
-            self.buf.clear();
-        }
-
-        fn on_open(&mut self, local: &str) {
-            if local == "entry" {
-                self.raw = Some(Raw::default());
-                self.in_author = false;
-                self.capture = None;
-                return;
-            }
-            // Only capture fields while inside an <entry>. This gate is also
-            // what keeps the *feed-level* `<updated>`/`<id>`/`<title>` out: they
-            // sit outside any `<entry>`, so `raw` is `None` when they open.
-            if self.raw.is_none() {
-                return;
-            }
-            match local {
-                "author" => self.in_author = true,
-                "id" => self.begin(Cap::Id),
-                "title" => self.begin(Cap::Title),
-                "published" => self.begin(Cap::Published),
-                "updated" => self.begin(Cap::Updated),
-                "doi" => self.begin(Cap::Doi),
-                "name" if self.in_author => self.begin(Cap::AuthorName),
-                _ => {}
-            }
-        }
-
-        fn on_close(&mut self, local: &str) {
-            let cap_matches = match &self.capture {
-                Some(Cap::Id) => local == "id",
-                Some(Cap::Title) => local == "title",
-                Some(Cap::Published) => local == "published",
-                Some(Cap::Updated) => local == "updated",
-                Some(Cap::Doi) => local == "doi",
-                Some(Cap::AuthorName) => local == "name",
-                None => false,
-            };
-            if cap_matches {
-                // Invariant, not input handling: `cap_matches` is true only in
-                // the `Some(_)` arms above, so `capture` is guaranteed present
-                // here regardless of what the feed contains.
-                let cap = self.capture.take().unwrap();
-                let text = core::mem::take(&mut self.buf);
-                if let Some(raw) = &mut self.raw {
-                    match cap {
-                        Cap::Id => raw.id = Some(text.trim().to_string()),
-                        Cap::Title => raw.title = Some(collapse_ws(&text)),
-                        Cap::Published => raw.published = Some(text.trim().to_string()),
-                        Cap::Updated => raw.updated = Some(text.trim().to_string()),
-                        // A blank `<arxiv:doi>` (empty, self-closing, or all
-                        // whitespace) is *no* DOI, not the empty DOI.
-                        Cap::Doi => {
-                            let doi = text.trim();
-                            if !doi.is_empty() {
-                                raw.doi = Some(doi.to_string());
-                            }
-                        }
-                        Cap::AuthorName => raw.authors.push(collapse_ws(&text)),
-                    }
-                }
-            }
-
-            if local == "author" {
-                self.in_author = false;
-            }
-            if local == "entry" {
-                if let Some(raw) = self.raw.take() {
-                    if let Some(entry) = into_entry(raw) {
-                        self.entries.push(entry);
-                    }
-                }
-            }
-        }
-
-        /// Append literal character data (a CDATA section) verbatim.
-        fn on_text(&mut self, text: &str) {
-            if self.capture.is_some() {
-                self.buf.push_str(text);
-            }
-        }
-
-        /// Append an escaped text run, decoding its entity/character references.
-        ///
-        /// Safe to call repeatedly for one element: `xmlparser` emits a `Text`
-        /// token spanning everything up to the next `<`, and a reference cannot
-        /// contain a `<`, so a reference is never split across two `Text`
-        /// tokens and no cross-call buffering is needed.
-        fn on_text_unescaped(&mut self, text: &str) {
-            if self.capture.is_none() {
-                return;
-            }
-            // The overwhelmingly common case: nothing to decode, no scanning.
-            if !text.contains('&') {
-                self.buf.push_str(text);
-                return;
-            }
-            push_decoded(&mut self.buf, text);
-        }
-    }
-
-    /// Decode XML entity and character references in `s`, appending to `out`.
-    ///
-    /// Handles the five predefined named references (`amp lt gt quot apos`) and
-    /// numeric character references (`&#NNN;`, `&#xHH;`). Anything else — an
-    /// unknown name, a malformed or out-of-range number, an unterminated `&amp`,
-    /// a bare `&` — is copied through **verbatim**. This is a bibliography
-    /// reader, not a validator: a literal `&foo;` left in a title is a far
-    /// better outcome than silently dropping text (or panicking).
-    fn push_decoded(out: &mut String, s: &str) {
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            // Copy the run up to the next `&`. Both `&` and `;` are ASCII and
-            // no UTF-8 continuation byte can equal them, so every index taken
-            // here lands on a char boundary.
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'&' {
-                i += 1;
-            }
-            if i > start {
-                out.push_str(&s[start..i]);
-            }
-            if i == bytes.len() {
-                break;
-            }
-            // At a `&`: decode `&<body>;` if we recognize it, else emit the `&`
-            // alone and resume scanning just after it (so `&amp&amp;` yields
-            // `&amp&`, not a swallowed tail).
-            let rest = &s[i + 1..];
-            match rest
-                .find(';')
-                .and_then(|end| decode_reference(&rest[..end]).map(|c| (c, end)))
-            {
-                Some((c, end)) => {
-                    out.push(c);
-                    i += end + 2; // `&` + body + `;`
-                }
-                None => {
-                    out.push('&');
-                    i += 1;
-                }
-            }
-        }
-    }
-
-    /// Decode the *body* of a reference (what sits between `&` and `;`), or
-    /// `None` if it is not one we recognize.
-    fn decode_reference(body: &str) -> Option<char> {
-        match body {
-            "amp" => return Some('&'),
-            "lt" => return Some('<'),
-            "gt" => return Some('>'),
-            "quot" => return Some('"'),
-            "apos" => return Some('\''),
-            _ => {}
-        }
-        let num = body.strip_prefix('#')?;
-        let code = match num.strip_prefix(['x', 'X']) {
-            Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                // Overflow (a 20-digit number) simply fails to parse ⇒ verbatim.
-                u32::from_str_radix(hex, 16).ok()?
-            }
-            Some(_) => return None,
-            None if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => {
-                num.parse::<u32>().ok()?
-            }
-            None => return None,
-        };
-        char::from_u32(code)
-    }
-
-    /// Parse an arXiv Atom feed into its valid entries. Returns `Err` only on a
-    /// malformed XML document.
-    pub fn parse_feed(xml: &str) -> Result<Vec<Entry>, String> {
-        let mut p = Parser {
-            entries: Vec::new(),
-            raw: None,
-            in_author: false,
-            capture: None,
-            buf: String::new(),
-        };
-
-        // The local name of the most recent ElementStart, awaiting its
-        // ElementEnd (Open / Empty / Close).
-        let mut pending: &str = "";
-
-        for tok in Tokenizer::from(xml) {
-            let tok = tok.map_err(|e| alloc::format!("arXiv Atom XML parse error: {e}"))?;
-            match tok {
-                Token::ElementStart { local, .. } => {
-                    pending = local.as_str();
-                }
-                Token::ElementEnd { end, .. } => match end {
-                    ElementEnd::Open => p.on_open(pending),
-                    ElementEnd::Empty => {
-                        // Opened and closed with no children: no text to capture.
-                        p.on_open(pending);
-                        p.on_close(pending);
-                    }
-                    ElementEnd::Close(_, local) => p.on_close(local.as_str()),
-                },
-                // Escaped source text vs. literal character data — see the
-                // module comment above; these two must not be merged.
-                Token::Text { text } => p.on_text_unescaped(text.as_str()),
-                Token::Cdata { text, .. } => p.on_text(text.as_str()),
-                _ => {}
-            }
-        }
-
-        Ok(p.entries)
-    }
-
-    /// Validate a raw entry's `<id>` and finalize it, or drop it (error entry).
-    fn into_entry(raw: Raw) -> Option<Entry> {
-        let id = raw.id?;
-        let (arxivid, version) = parse_arxiv_id(&id)?;
-        Some(Entry {
-            arxivid,
-            version,
-            title: raw.title,
-            authors: raw.authors,
-            published: raw.published,
-            updated: raw.updated,
-            doi: raw.doi,
-        })
-    }
-
-    /// Parse an entry `<id>` of the form
-    /// `https?://arxiv.org/abs/<arxivid>[vN]` (case-insensitive scheme/host),
-    /// returning `(arxivid, version)`. `None` if it is not an `…/abs/…` URL.
-    fn parse_arxiv_id(id: &str) -> Option<(String, Option<u32>)> {
-        // arXiv ids and URLs are ASCII, so lowercasing preserves byte offsets.
-        let lower = id.to_ascii_lowercase();
-        let rest = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))?;
-        let after = rest.strip_prefix("arxiv.org/abs/")?;
-        let start = id.len() - after.len();
-        let idpart = &id[start..];
-        if idpart.is_empty() {
-            return None;
-        }
-        let (base, version) = super::split_version(idpart);
-        if base.is_empty() {
-            return None;
-        }
-        Some((base.to_string(), version))
-    }
-
-    /// Trim and collapse internal runs of whitespace/newlines to single spaces.
-    fn collapse_ws(s: &str) -> String {
-        let mut out = String::new();
-        let mut pending_space = false;
-        for c in s.chars() {
-            if c.is_whitespace() {
-                if !out.is_empty() {
-                    pending_space = true;
-                }
-            } else {
-                if pending_space {
-                    out.push(' ');
-                    pending_space = false;
-                }
-                out.push(c);
-            }
-        }
-        out
-    }
 }

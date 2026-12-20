@@ -1,6 +1,6 @@
 //! The [`Source`] trait and the types a source returns.
 //!
-//! A source is a provider of bibliographic info (arXiv, DOI, …). It implements
+//! A source is a provider of bibliographic info (arXiv, Hexagon, DOI, …). It implements
 //! [`Source::retrieve_chunk`], and optionally [`Source::interpret`]; the
 //! manager handles routing, cache lookup, chunking, rate-limiting, and chaining.
 //!
@@ -34,13 +34,16 @@
 //! read, never what is stored, and needs no request for entries already cached.
 
 pub mod arxiv;
+mod atom;
 pub mod bibfile;
 pub mod doi;
+pub mod hexagon;
 pub mod manual;
 
 pub use arxiv::{ArxivSource, load_override_dois};
 pub use bibfile::{BibParser, BibliographyFileSource};
 pub use doi::DoiSource;
+pub use hexagon::HexagonSource;
 pub use manual::ManualSource;
 
 use alloc::string::String;
