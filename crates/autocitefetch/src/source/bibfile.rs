@@ -47,14 +47,17 @@ use crate::batching::{Fill, RefreshBatching, TopUp};
 use crate::csl::CslValue;
 use crate::error::Error;
 use crate::fetch::Request;
-use crate::source::{Resolution, RetrieveCtx, Source};
+use crate::source::{FormatParser, Resolution, RetrieveCtx, Source};
 use crate::BoxFuture;
 
 /// Parses raw bibliography-file bytes into a [`CslValue`] (an array of items or
 /// an id → item object). The host chooses the format; on failure it returns a
 /// human-readable message. A plain function pointer, so non-capturing closures
 /// like `|b| serde_yaml::from_slice(b).map_err(|e| e.to_string())` coerce to it.
-pub type BibParser = fn(&[u8]) -> Result<CslValue, String>;
+///
+/// The same type as [`FormatParser`], under the name this module has always
+/// used.
+pub type BibParser = FormatParser;
 
 /// The built-in JSON parser used by [`BibliographyFileSource::new`].
 fn parse_json(bytes: &[u8]) -> Result<CslValue, String> {

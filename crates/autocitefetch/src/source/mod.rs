@@ -32,17 +32,26 @@
 //! Splitting the two is what keeps the cache independent of the options of a
 //! run: changing arXiv's DOI overrides or its chain target changes what is
 //! read, never what is stored, and needs no request for entries already cached.
+//!
+//! # Data formats
+//!
+//! The core decodes JSON only. A source that reads data in another format
+//! takes a [`FormatParser`] from the host: [`BibliographyFileSource`] for
+//! bibliography files (JSON by default), [`GithubSource`] for a repository's
+//! `CITATION.cff` (YAML, so the parser is required).
 
 pub mod arxiv;
 mod atom;
 pub mod bibfile;
 pub mod doi;
+pub mod github;
 pub mod hexagon;
 pub mod manual;
 
 pub use arxiv::{ArxivSource, load_override_dois};
 pub use bibfile::{BibParser, BibliographyFileSource};
 pub use doi::DoiSource;
+pub use github::GithubSource;
 pub use hexagon::HexagonSource;
 pub use manual::ManualSource;
 
@@ -57,6 +66,21 @@ use crate::error::Error;
 use crate::fetch::Fetcher;
 use crate::report::Reporter;
 use crate::BoxFuture;
+
+/// Decodes the bytes of a document in some data format — YAML, TOML, JSON, … —
+/// into a [`CslValue`] (a JSON value), or answers a human-readable error
+/// message.
+///
+/// This is how the core stays free of format crates: the host, which may
+/// depend on any of them, hands the decoder over, and a source works on the
+/// decoded JSON value. Any serde deserializer can produce a `CslValue`
+/// (`serde_json::Value` is a `Deserialize` type), so a decoder is one line.
+/// A plain function pointer, so a non-capturing closure such as
+/// `|b| serde_yaml_ng::from_slice(b).map_err(|e| e.to_string())` coerces to it.
+///
+/// Used by [`BibliographyFileSource::with_parser`] (as [`BibParser`]) and by
+/// [`GithubSource::new`].
+pub type FormatParser = fn(&[u8]) -> Result<CslValue, String>;
 
 /// What a source resolved a single requested key into.
 #[derive(Debug)]
@@ -252,6 +276,9 @@ pub trait Source {
     ///   lowercase — arXiv's old-style ids carry a case-significant subject class
     ///   (`math.AG/0601001`) and a bibliography key is an opaque label matched
     ///   byte-for-byte against the file. See their module docs.
+    /// * [`GithubSource`] lowercases only the `owner/repo` part of
+    ///   `owner/repo#ref`: GitHub matches repository names case-insensitively,
+    ///   but branch and tag names are case-sensitive.
     ///
     /// Implementations must be **idempotent** (`f(f(k)) == f(k)`): the manager
     /// applies this more than once along a chain.
