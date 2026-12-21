@@ -8,3 +8,4 @@
 # any un-ignoring. Here the committed file is a scratch artifact too, so both go.
 /.citations*
 /._.citations*
+/.worktrees
