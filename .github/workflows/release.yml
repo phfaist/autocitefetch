@@ -1,0 +1,83 @@
+name: release
+
+# Started by hand only, from `main`: runs the tests, publishes the workspace
+# crates to crates.io, then tags the published commit `vX.Y.Z`. With `dry_run`,
+# cargo runs with `--dry-run`: nothing is uploaded and no tag is created.
+#
+# Authentication uses crates.io trusted publishing, so there is no token to
+# store. Each crate must list this repository and `release.yml` as a trusted
+# publisher (crates.io > crate > Settings > Trusted Publishing).
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: run cargo publish with --dry-run, and do not tag"
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "3"
+
+# Never run two releases at once, nor interrupt one that is publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the version tag
+      id-token: write # exchanged for a short-lived crates.io token
+    steps:
+      - name: Require main for a live release
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::live releases must be run from main, not $GITHUB_REF_NAME"
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # `cargo publish --workspace` needs cargo >= 1.90, above the MSRV.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Determine the version tag
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -er '[.packages[].version] | unique
+                      | if length == 1 then .[0] else error("crate versions differ") end')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Check that the tag does not exist yet
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent; then
+            echo "::error::tag $TAG already exists; bump the version first"
+            exit 1
+          fi
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Publish (dry run)
+        if: ${{ inputs.dry_run }}
+        run: cargo publish --workspace --locked --dry-run
+      - name: Authenticate with crates.io
+        if: ${{ !inputs.dry_run }}
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish to crates.io
+        if: ${{ !inputs.dry_run }}
+        run: cargo publish --workspace --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - name: Tag the published commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" --silent \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
